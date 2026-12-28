@@ -47,10 +47,7 @@ pub fn build_sub_registry(
     reg.enable_sanitizer(&project_path, sanitize_limits_from(config));
     let _ = register_core_tools(&mut reg, backend, &project_path, config);
     reg.install_meta_schemas();
-    reg.set_profile(
-        &config.tool_profile,
-        config.safety.permission_mode == crate::config::PermissionMode::ReadOnly,
-    );
+    apply_tool_profile(&mut reg, config);
     reg
 }
 
@@ -97,24 +94,60 @@ pub fn build_default_registry_with_holder(
 
     // Delegation tools (sub-agent uses a delegation-free registry).
     let llm: Arc<dyn LlmClient> = Arc::from(build_client(&config.model));
+    let subagent_llm: Option<Arc<dyn LlmClient>> = if config.subagent_model.trim().is_empty() {
+        None
+    } else {
+        let child_model = config.resolve_subagent_model();
+        Some(Arc::from(build_client(&child_model)))
+    };
     let sub_backend = backend.clone();
     let sub_pp = project_path.clone();
     let sub_cfg = config.clone();
     let factory: delegate::SubRegistryFactory =
         Arc::new(move || build_sub_registry(sub_backend.clone(), sub_pp.clone(), &sub_cfg));
+    let manager = Arc::new(crate::agent::subagent_tasks::SubagentTaskManager::new(
+        config.max_subagent_concurrency.max(1) as usize,
+    ));
+    reg.set_subagent_manager(manager.clone());
     reg.register(Box::new(delegate::DelegateTaskTool {
         llm,
         config: config.clone(),
         project_path: project_path.clone(),
         sub_registry: factory,
+        manager: manager.clone(),
+        subagent_llm,
     }));
+    reg.register(Box::new(delegate::CollectTasksTool {
+        manager: manager.clone(),
+    }));
+    reg.register(Box::new(delegate::GetTaskStatusTool {
+        manager: manager.clone(),
+    }));
+    reg.register(Box::new(delegate::CancelTaskTool { manager }));
 
     reg.install_meta_schemas();
+    apply_tool_profile(&mut reg, config);
+    (reg, holder)
+}
+
+fn apply_tool_profile(reg: &mut ToolRegistry, config: &AgentConfig) {
     reg.set_profile(
         &config.tool_profile,
         config.safety.permission_mode == crate::config::PermissionMode::ReadOnly,
     );
-    (reg, holder)
+    let media_capable = config.enable_media_tools
+        && (config.model.multimodal
+            || config
+                .multimodal
+                .as_ref()
+                .map(|m| m.multimodal || m.video || m.audio || m.pdf)
+                .unwrap_or(false));
+    if !media_capable {
+        reg.deactivate_where(|n| n.starts_with("understand_") || n.starts_with("analyze_image"));
+    }
+    if !config.model.multimodal || !config.enable_media_tools {
+        reg.deactivate_where(|n| n == "read_image");
+    }
 }
 
 /// Register the core tool set shared by main + sub agents.
@@ -210,6 +243,7 @@ fn register_core_tools(
     reg.register(Box::new(todo::TodoSummaryTool {
         store: todo_store.clone(),
     }));
+    reg.register(Box::new(todo::AddExecutionRecordTool));
     reg.register(Box::new(todo::ListTodoFilesTool { store: todo_store }));
 
     // Web tools
@@ -293,10 +327,12 @@ fn register_core_tools(
     }));
 
     // Multimodal tools
-    let mm_ctx = multimodal::MultimodalCtx::new(
+    let mm_ctx = multimodal::MultimodalCtx::with_limits(
         config.multimodal.clone(),
         project_path.clone(),
         config.timeouts.web_request,
+        config.multimodal_max_concurrency.max(1) as usize,
+        config.multimodal_max_retries,
     );
     reg.register(Box::new(multimodal::UnderstandImageTool {
         ctx: mm_ctx.clone(),
@@ -306,6 +342,10 @@ fn register_core_tools(
     }));
     reg.register(Box::new(multimodal::UnderstandUiDesignTool {
         ctx: mm_ctx.clone(),
+    }));
+    reg.register(Box::new(multimodal::ReadImageTool {
+        project_path: project_path.clone(),
+        main_model: config.model.clone(),
     }));
     reg.register(Box::new(multimodal::ImageConsistencyTool { ctx: mm_ctx }));
 
@@ -351,6 +391,7 @@ mod tests {
             "switch_session",
             "new_session",
             "continue_session",
+            "read_image",
             "understand_image",
             "understand_video",
             "understand_ui_design",

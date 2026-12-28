@@ -242,13 +242,52 @@ impl ShellTool {
         out.join("\n")
     }
 
+    /// Does the command contain an active shell operator outside single
+    /// quotes? Data commands are only safe when they truly only echo/search
+    /// data, not when they chain/execute another command.
+    fn has_active_shell_operator(command: &str) -> bool {
+        let mut chars = command.chars().peekable();
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut escaped = false;
+        while let Some(ch) = chars.next() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' && !in_single {
+                escaped = true;
+                continue;
+            }
+            if ch == '\'' && !in_double {
+                in_single = !in_single;
+                continue;
+            }
+            if ch == '"' && !in_single {
+                in_double = !in_double;
+                continue;
+            }
+            if in_single {
+                continue;
+            }
+            // $() and backticks execute even inside double quotes.
+            if ch == '`' || (ch == '$' && chars.peek() == Some(&'(')) {
+                return true;
+            }
+            if !in_double && matches!(ch, ';' | '|' | '&' | '\n' | '\r') {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Text the dangerous patterns should inspect.
     fn dangerous_scan_text(command: &str) -> String {
         let name = Self::first_command(command);
         if name.is_empty() {
             return String::new();
         }
-        if Self::is_data_command(&name, command) {
+        if Self::is_data_command(&name, command) && !Self::has_active_shell_operator(command) {
             return String::new();
         }
         if Self::is_wrapper(&name) {
@@ -263,16 +302,23 @@ impl ShellTool {
         if c.is_empty() {
             return false;
         }
+        let normalized = c.split_whitespace().collect::<Vec<_>>().join(" ");
         let patterns = [
             "rm -rf /",
             "rm -rf /*",
+            "rm -fr /",
+            "rm -fr /*",
+            "rm -rf -- /",
+            "rm -fr -- /",
+            "rm -r -f /",
+            "rm -f -r /",
             ":(){:|:&};:", // fork bomb
             "mkfs",
             "dd if=/dev/zero",
             "> /dev/sda",
             "chmod -r 000 /",
         ];
-        patterns.iter().any(|p| c.contains(p))
+        patterns.iter().any(|p| normalized.contains(p))
     }
 
     /// Resolve a command name on PATH / as a shell builtin (native backend).
@@ -1200,5 +1246,23 @@ mod tests {
             "cat > x.sh <<'EOF'\nrm -rf /\nEOF"
         ));
         assert!(!ShellTool::is_dangerous("find . -name 'rm -rf /'"));
+    }
+
+    #[test]
+    fn is_dangerous_handles_chaining_and_flag_variants() {
+        for cmd in [
+            "echo x; rm -rf /",
+            "ls && rm -rf /",
+            "false || rm -rf /",
+            "echo \"$(rm -rf /)\"",
+            "rm -fr /",
+            "rm  -rf   /",
+            "sudo rm -rf -- /",
+        ] {
+            assert!(ShellTool::is_dangerous(cmd), "should detect: {cmd}");
+        }
+        // Single-quoted text and harmless data commands remain allowed.
+        assert!(!ShellTool::is_dangerous("echo 'rm -rf /'"));
+        assert!(!ShellTool::is_dangerous("rg 'rm -rf /' src"));
     }
 }

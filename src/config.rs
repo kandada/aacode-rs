@@ -71,9 +71,28 @@ pub struct ModelConfig {
     pub pricing: Option<serde_json::Value>,
     #[serde(default)]
     pub multimodal: bool,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub video: bool,
+    #[serde(default)]
+    pub audio: bool,
+    #[serde(default)]
+    pub pdf: bool,
+    #[serde(default)]
+    pub multimodal_source: Option<String>,
+    #[serde(default)]
+    pub display_name: Option<String>,
     /// Per-request deadline (secs). Falls back to config.timeouts.model_request.
     #[serde(default)]
     pub request_timeout_secs: Option<u64>,
+    /// Legacy multimodal validation overrides (parity with Python multimodal.models).
+    #[serde(default)]
+    pub max_image_size: Option<u64>,
+    #[serde(default)]
+    pub max_video_size: Option<u64>,
+    #[serde(default)]
+    pub supported_formats: Option<serde_json::Value>,
 }
 
 fn default_model_name() -> String {
@@ -162,12 +181,31 @@ impl Default for ModelConfig {
             max_output_tokens: None,
             pricing: None,
             multimodal: false,
+            provider: None,
+            video: false,
+            audio: false,
+            pdf: false,
+            multimodal_source: None,
+            display_name: None,
             request_timeout_secs: None,
+            max_image_size: None,
+            max_video_size: None,
+            supported_formats: None,
         }
     }
 }
 
 impl ModelConfig {
+    /// Effective completion cap for an API request. `max_output_tokens` is
+    /// canonical and wins over the legacy `max_tokens` field.
+    pub fn resolved_max_tokens(&self) -> u32 {
+        self.max_output_tokens
+            .filter(|&v| v > 0)
+            .map(|v| v.min(u32::MAX as usize) as u32)
+            .or_else(|| (self.max_tokens > 0).then_some(self.max_tokens))
+            .unwrap_or(default_max_tokens())
+    }
+
     /// Resolve the effective base URL. If explicitly set, use it. Otherwise
     /// infer from the model name + gateway, mirroring the Python behavior.
     pub fn resolved_base_url(&self) -> String {
@@ -440,8 +478,8 @@ pub struct ContextConfig {
         deserialize_with = "deserialize_usize_lenient"
     )]
     pub protect_last_user_rounds: usize,
-    /// Retrieval-style context control (no summary). Advance a frozen cutoff
-    /// when the model view exceeds this many tokens.
+    /// Retrieval-style context control. Advance a frozen cutoff when the model
+    /// view exceeds this many tokens (summary mode is configured separately).
     #[serde(
         default = "d_retrieval_trigger",
         deserialize_with = "deserialize_usize_lenient"
@@ -465,6 +503,34 @@ pub struct ContextConfig {
         deserialize_with = "deserialize_usize_lenient"
     )]
     pub retrieval_keep_min_rounds: usize,
+    /// Optional AI summary of omitted prefix: off | adaptive | always.
+    #[serde(
+        default = "d_summary_mode",
+        alias = "summaryMode",
+        deserialize_with = "deserialize_string_lenient"
+    )]
+    pub summary_mode: String,
+    /// Adaptive summary threshold: shadowed prefix tokens needed to summarize.
+    #[serde(
+        default = "d_summary_min_shadow_tokens",
+        alias = "summaryMinShadowTokens",
+        deserialize_with = "deserialize_usize_lenient"
+    )]
+    pub summary_min_shadow_tokens: usize,
+    /// Reserved output/input budget for the summary call.
+    #[serde(
+        default = "d_summary_max_tokens",
+        alias = "summaryMaxTokens",
+        deserialize_with = "deserialize_usize_lenient"
+    )]
+    pub summary_max_tokens: usize,
+    /// Optional separate model key for summary generation; empty = main model.
+    #[serde(
+        default,
+        alias = "summaryModel",
+        deserialize_with = "deserialize_string_lenient"
+    )]
+    pub summary_model: String,
     /// Quality-first trigger as a fraction of the model window (default 0.8).
     #[serde(
         default = "d_window_ratio",
@@ -527,6 +593,15 @@ pub struct ContextConfig {
     pub prune_min_rounds: usize,
 }
 
+fn d_summary_mode() -> String {
+    crate::agent::summary::DEFAULT_SUMMARY_MODE.to_string()
+}
+fn d_summary_min_shadow_tokens() -> usize {
+    crate::agent::summary::DEFAULT_SUMMARY_MIN_SHADOW_TOKENS
+}
+fn d_summary_max_tokens() -> usize {
+    crate::agent::summary::DEFAULT_SUMMARY_MAX_TOKENS
+}
 fn d_window_ratio() -> f64 {
     0.8
 }
@@ -604,6 +679,10 @@ impl Default for ContextConfig {
             retrieval_keep_tokens: d_retrieval_keep(),
             retrieval_keep_recent_user_messages: d_retrieval_recent(),
             retrieval_keep_min_rounds: d_retrieval_rounds(),
+            summary_mode: d_summary_mode(),
+            summary_min_shadow_tokens: d_summary_min_shadow_tokens(),
+            summary_max_tokens: d_summary_max_tokens(),
+            summary_model: String::new(),
             window_ratio: d_window_ratio(),
             headroom_tokens: d_headroom(),
             retain_ratio: d_retain_ratio(),
@@ -715,8 +794,41 @@ pub struct AgentConfig {
     /// Optional dedicated multimodal (vision) model config.
     #[serde(default)]
     pub multimodal: Option<ModelConfig>,
+    /// Optional v3 user provider overrides (api_key/base_url/env_key).
+    #[serde(default)]
+    pub providers: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Optional v3 user model overrides/custom models.
+    #[serde(default)]
+    pub models: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Optional selected catalog model key (e.g. `deepseek` or `provider/model-id`).
+    #[serde(default)]
+    pub model_key: Option<String>,
+    #[serde(default)]
+    pub default_model: String,
+    /// Optional selected multimodal catalog model key.
+    #[serde(default)]
+    pub multimodal_model: String,
+    #[serde(default)]
+    pub config_version: Option<u32>,
     #[serde(default = "d_max_iter")]
     pub max_iterations: u32,
+    #[serde(default = "d_subagent_concurrency")]
+    pub max_subagent_concurrency: u32,
+    /// Per-child iteration cap (Python `max_sub_agent_iterations`, default 100).
+    #[serde(default = "d_subagent_iterations", alias = "max_sub_agent_iterations")]
+    pub max_subagent_iterations: u32,
+    /// Optional model key override for delegated sub-agents (Python `subagent_model`).
+    #[serde(default)]
+    pub subagent_model: String,
+    /// Whether multimodal tools may be advertised in the `full` profile.
+    #[serde(default = "d_true")]
+    pub enable_media_tools: bool,
+    /// Concurrent in-flight multimodal tool requests (default 2).
+    #[serde(default = "d_mm_concurrency")]
+    pub multimodal_max_concurrency: u32,
+    /// Extra retries for retryable multimodal API failures (default 1).
+    #[serde(default = "d_mm_retries")]
+    pub multimodal_max_retries: u32,
     /// Tool schema profile: core | auto | web | full.
     #[serde(
         default = "d_tool_profile",
@@ -762,6 +874,21 @@ pub struct AgentConfig {
 fn d_max_iter() -> u32 {
     300
 }
+fn d_subagent_concurrency() -> u32 {
+    3
+}
+fn d_subagent_iterations() -> u32 {
+    100
+}
+fn d_true() -> bool {
+    true
+}
+fn d_mm_concurrency() -> u32 {
+    2
+}
+fn d_mm_retries() -> u32 {
+    1
+}
 fn d_tool_profile() -> String {
     "auto".to_string()
 }
@@ -771,7 +898,19 @@ impl Default for AgentConfig {
         AgentConfig {
             model: ModelConfig::default(),
             multimodal: None,
+            providers: std::collections::BTreeMap::new(),
+            models: std::collections::BTreeMap::new(),
+            model_key: None,
+            default_model: String::new(),
+            multimodal_model: String::new(),
+            config_version: None,
             max_iterations: d_max_iter(),
+            max_subagent_concurrency: d_subagent_concurrency(),
+            max_subagent_iterations: d_subagent_iterations(),
+            subagent_model: String::new(),
+            enable_media_tools: d_true(),
+            multimodal_max_concurrency: d_mm_concurrency(),
+            multimodal_max_retries: d_mm_retries(),
             tool_profile: d_tool_profile(),
             plan_first: false,
             shell_backend: ShellBackendChoice::Auto,
@@ -793,6 +932,441 @@ impl Default for AgentConfig {
 }
 
 impl AgentConfig {
+    /// Resolve catalog defaults/overrides into the effective flat ModelConfig.
+    /// Old flat TaskConfig JSON (no model_key/default_model) is left untouched.
+    pub fn resolve_catalog_defaults(&mut self) {
+        let key = self
+            .model_key
+            .clone()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                (!self.default_model.trim().is_empty()).then(|| self.default_model.clone())
+            });
+        if let Some(key) = key {
+            if let Some(resolved) = self.resolve_model_key(&key) {
+                self.model = resolved;
+            }
+        }
+        if !self.multimodal_model.trim().is_empty() {
+            if let Some(resolved) = self.resolve_multimodal_key(&self.multimodal_model) {
+                self.multimodal = Some(resolved);
+            }
+        }
+        // Match Python `_check_main_model_multimodal`: when no dedicated
+        // multimodal model is selected and the main model is vision-capable,
+        // reuse the main model for multimodal tools.
+        if self.multimodal.is_none() && self.model.multimodal {
+            let mut mm = self.model.clone();
+            mm.multimodal = true;
+            self.multimodal = Some(mm);
+        }
+        // No explicit choice and main model is text-only: auto-select a
+        // connected vision-capable model if one is actually available.
+        if self.multimodal.is_none() {
+            if let Some(auto) = self.auto_multimodal_model() {
+                self.multimodal = Some(auto);
+            }
+        }
+    }
+
+    fn auto_multimodal_model(&self) -> Option<ModelConfig> {
+        let base = self.multimodal.clone().unwrap_or_default();
+        let mut catalog_keys: Vec<String> = crate::catalog::model_catalog()
+            .get("models")
+            .and_then(|v| v.as_object())
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        catalog_keys.sort();
+        for key in catalog_keys {
+            let Some(entry) = crate::catalog::model_entry(&key) else {
+                continue;
+            };
+            if !entry
+                .get("multimodal")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if let Some(resolved) = self.resolve_model_key_with_base(&key, base.clone()) {
+                if resolved
+                    .api_key
+                    .as_ref()
+                    .map(|k| !k.trim().is_empty())
+                    .unwrap_or(false)
+                {
+                    return Some(resolved);
+                }
+            }
+        }
+        let mut overlay_keys: Vec<String> = self.models.keys().cloned().collect();
+        overlay_keys.sort();
+        for key in overlay_keys {
+            let Some(overlay) = self.models.get(&key) else {
+                continue;
+            };
+            if !overlay
+                .get("multimodal")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if let Some(resolved) = self.resolve_model_key_with_base(&key, base.clone()) {
+                if resolved
+                    .api_key
+                    .as_ref()
+                    .map(|k| !k.trim().is_empty())
+                    .unwrap_or(false)
+                {
+                    return Some(resolved);
+                }
+            }
+        }
+        None
+    }
+
+    fn resolve_multimodal_key(&self, key: &str) -> Option<ModelConfig> {
+        // Resolve from a clean base so a dedicated multimodal model never
+        // inherits the main model's API key/base_url/gateway. If the same key
+        // is intentionally reused, start from the already-resolved main model.
+        let main_key = self
+            .model_key
+            .as_deref()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                (!self.default_model.trim().is_empty()).then_some(self.default_model.as_str())
+            });
+        let base = if main_key == Some(key) {
+            self.model.clone()
+        } else {
+            self.multimodal.clone().unwrap_or_default()
+        };
+        self.resolve_model_key_with_base(key, base)
+    }
+
+    fn apply_provider_overrides(
+        &self,
+        merged: &mut ModelConfig,
+        explicit_key: bool,
+        explicit_base: bool,
+    ) {
+        let provider_id = merged.provider.clone().unwrap_or_default();
+        if let Some(prov) = self.providers.get(&provider_id) {
+            if !explicit_key {
+                if let Some(v) = prov
+                    .get("api_key")
+                    .and_then(|v| v.as_str())
+                    .filter(|v| !v.trim().is_empty())
+                {
+                    merged.api_key = Some(v.to_string());
+                }
+            }
+            if !explicit_base {
+                if let Some(v) = prov
+                    .get("base_url")
+                    .and_then(|v| v.as_str())
+                    .filter(|v| !v.trim().is_empty())
+                {
+                    merged.base_url = Some(v.to_string());
+                }
+            }
+            if merged.api_key.is_none() {
+                if let Some(env_name) = prov.get("env_key").and_then(|v| v.as_str()) {
+                    if let Ok(v) = std::env::var(env_name) {
+                        if !v.trim().is_empty() {
+                            merged.api_key = Some(v);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(p) = crate::catalog::provider_entry(&provider_id) {
+            if merged.api_key.is_none() {
+                if let Some(env_name) = p.get("env_key").and_then(|v| v.as_str()) {
+                    if let Ok(v) = std::env::var(env_name) {
+                        if !v.trim().is_empty() {
+                            merged.api_key = Some(v);
+                        }
+                    }
+                }
+            }
+            if !explicit_base && merged.base_url.is_none() {
+                merged.base_url = p
+                    .get("base_url")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+            }
+        }
+    }
+
+    fn catalog_multimodal_by_name(name: &str, provider: Option<&str>) -> Option<serde_json::Value> {
+        let catalog = crate::catalog::model_catalog();
+        let models = catalog.get("models")?.as_object()?;
+        let target = name.trim().to_lowercase();
+        if target.is_empty() {
+            return None;
+        }
+        let provider_norm = provider
+            .map(|p| p.trim().to_lowercase())
+            .filter(|p| !p.is_empty());
+        let mut matches: Vec<serde_json::Value> = models
+            .values()
+            .filter(|entry| {
+                let Some(obj) = entry.as_object() else {
+                    return false;
+                };
+                let entry_name = obj
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_lowercase();
+                if entry_name != target {
+                    return false;
+                }
+                if let Some(pid) = &provider_norm {
+                    let entry_provider = obj
+                        .get("provider")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_lowercase();
+                    if !entry_provider.is_empty() && &entry_provider != pid {
+                        return false;
+                    }
+                }
+                true
+            })
+            .cloned()
+            .collect();
+        if matches.len() != 1 && provider_norm.is_none() {
+            return None;
+        }
+        matches.pop()
+    }
+
+    fn resolve_model_key_with_base(&self, key: &str, base: ModelConfig) -> Option<ModelConfig> {
+        let entry = crate::catalog::model_entry(key);
+        let is_custom_key = entry.is_none();
+        let overlay = self.models.get(key).cloned();
+        if entry.is_none() && overlay.is_none() {
+            return None;
+        }
+        let mut merged = base;
+        if entry.is_none() {
+            if let Some(custom) = &overlay {
+                merged.name = custom
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(key)
+                    .to_string();
+            }
+        }
+        if let Some(entry) = entry {
+            Self::apply_value_to_model(&mut merged, &entry);
+        }
+        // Precedence: user model overlay > provider override > catalog entry > flat legacy.
+        // Provider override is applied before the overlay so model-specific keys/URLs win;
+        // it is still allowed to override catalog defaults and flat legacy values.
+        let ov_key = overlay
+            .as_ref()
+            .and_then(|o| o.get("api_key").or_else(|| o.get("apiKey")))
+            .and_then(|v| v.as_str())
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        let ov_base = overlay
+            .as_ref()
+            .and_then(|o| o.get("base_url").or_else(|| o.get("baseUrl")))
+            .and_then(|v| v.as_str())
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        if let Some(pid) = overlay
+            .as_ref()
+            .and_then(|o| o.get("provider"))
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.trim().is_empty())
+        {
+            merged.provider = Some(pid.to_string());
+        }
+        self.apply_provider_overrides(&mut merged, ov_key, ov_base);
+        if let Some(overlay) = overlay {
+            Self::apply_value_to_model(&mut merged, &overlay);
+        }
+        // Custom model keys do not match catalog keys (e.g. key
+        // `deepseek-flash` vs catalog key `deepseek`). When the user did not
+        // mark multimodal, recover capability from a unique catalog name match
+        // so provider attempts are not blocked by incomplete metadata.
+        if is_custom_key && !merged.multimodal {
+            if let Some(fallback) =
+                Self::catalog_multimodal_by_name(&merged.name, merged.provider.as_deref())
+            {
+                if fallback
+                    .get("multimodal")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    merged.multimodal = true;
+                    if fallback
+                        .get("video")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    {
+                        merged.video = true;
+                    }
+                    if fallback
+                        .get("audio")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    {
+                        merged.audio = true;
+                    }
+                    if fallback
+                        .get("pdf")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false)
+                    {
+                        merged.pdf = true;
+                    }
+                    if merged
+                        .multimodal_source
+                        .as_deref()
+                        .map(|s| s.is_empty() || s == "user")
+                        .unwrap_or(true)
+                    {
+                        merged.multimodal_source = Some("catalog-name".into());
+                    }
+                }
+            }
+        }
+        Some(merged)
+    }
+
+    fn resolve_model_key(&self, key: &str) -> Option<ModelConfig> {
+        self.resolve_model_key_with_base(key, self.model.clone())
+    }
+
+    /// Resolve the dedicated child-agent model route (falls back to main model).
+    pub fn resolve_subagent_model(&self) -> ModelConfig {
+        let key = self.subagent_model.trim();
+        if key.is_empty() {
+            return self.model.clone();
+        }
+        let mut model = self
+            .resolve_model_key_with_base(key, self.model.clone())
+            .unwrap_or_else(|| self.model.clone());
+        model.apply_env();
+        model
+    }
+
+    /// Resolve the optional dedicated summary model route.
+    pub fn resolve_summary_model(&self) -> Option<ModelConfig> {
+        let key = self.context.summary_model.trim();
+        if key.is_empty() {
+            return None;
+        }
+        if let Some(mut model) = self.resolve_model_key(key) {
+            model.apply_env();
+            return Some(model);
+        }
+        if key == self.model.name
+            || key == self.default_model
+            || self.model_key.as_deref() == Some(key)
+        {
+            let mut model = self.model.clone();
+            model.apply_env();
+            return Some(model);
+        }
+        None
+    }
+
+    fn apply_value_to_model(model: &mut ModelConfig, value: &serde_json::Value) {
+        let Some(obj) = value.as_object() else {
+            return;
+        };
+        if let Some(v) = obj.get("name").and_then(|v| v.as_str()) {
+            if !v.is_empty() {
+                model.name = v.to_string();
+            }
+        }
+        if let Some(v) = obj
+            .get("display_name")
+            .or_else(|| obj.get("displayName"))
+            .and_then(|v| v.as_str())
+        {
+            model.display_name = Some(v.to_string());
+        }
+        if let Some(v) = obj.get("provider").and_then(|v| v.as_str()) {
+            model.provider = Some(v.to_string());
+        }
+        if let Some(v) = obj.get("gateway").and_then(|v| v.as_str()) {
+            model.gateway = Gateway::parse(v);
+        }
+        if let Some(v) = obj
+            .get("base_url")
+            .or_else(|| obj.get("baseUrl"))
+            .and_then(|v| v.as_str())
+        {
+            if !v.is_empty() {
+                model.base_url = Some(v.to_string());
+            }
+        }
+        if let Some(v) = obj
+            .get("api_key")
+            .or_else(|| obj.get("apiKey"))
+            .and_then(|v| v.as_str())
+        {
+            if !v.is_empty() {
+                model.api_key = Some(v.to_string());
+            }
+        }
+        if let Some(v) = obj.get("context_window").and_then(|v| v.as_u64()) {
+            model.context_window = (v > 0).then_some(v as usize);
+        }
+        if let Some(v) = obj.get("max_output_tokens").and_then(|v| v.as_u64()) {
+            model.max_output_tokens = (v > 0).then_some(v as usize);
+        }
+        if let Some(v) = obj.get("multimodal").and_then(|v| v.as_bool()) {
+            model.multimodal = v;
+        }
+        if let Some(v) = obj.get("video").and_then(|v| v.as_bool()) {
+            model.video = v;
+        }
+        if let Some(v) = obj.get("audio").and_then(|v| v.as_bool()) {
+            model.audio = v;
+        }
+        if let Some(v) = obj.get("pdf").and_then(|v| v.as_bool()) {
+            model.pdf = v;
+        }
+        if let Some(v) = obj
+            .get("multimodal_source")
+            .or_else(|| obj.get("multimodalSource"))
+            .and_then(|v| v.as_str())
+        {
+            model.multimodal_source = Some(v.to_string());
+        }
+        if let Some(v) = obj.get("pricing") {
+            model.pricing = Some(v.clone());
+        }
+        if let Some(v) = obj
+            .get("max_image_size")
+            .and_then(|v| v.as_u64())
+            .filter(|v| *v > 0)
+        {
+            model.max_image_size = Some(v);
+        }
+        if let Some(v) = obj
+            .get("max_video_size")
+            .and_then(|v| v.as_u64())
+            .filter(|v| *v > 0)
+        {
+            model.max_video_size = Some(v);
+        }
+        if let Some(v) = obj.get("supported_formats").filter(|v| v.is_object()) {
+            model.supported_formats = Some(v.clone());
+        }
+    }
+
     /// Apply environment overrides to the model + search config.
     pub fn apply_env(&mut self) {
         self.model.apply_env();
@@ -885,6 +1459,11 @@ impl AgentConfig {
             self.context.headroom_tokens = d_headroom();
         } else if self.context.headroom_tokens >= window {
             self.context.headroom_tokens = (window / 16).max(1);
+        }
+        self.context.summary_mode =
+            crate::agent::summary::normalize_summary_mode(&self.context.summary_mode);
+        if self.context.summary_max_tokens == 0 {
+            self.context.summary_max_tokens = d_summary_max_tokens();
         }
         if self.tool_profile.trim().is_empty() {
             self.tool_profile = d_tool_profile();
@@ -1115,6 +1694,22 @@ mod tests {
         m.name = "claude-3".into();
         m.gateway = Gateway::Anthropic;
         assert_eq!(m.resolved_base_url(), "https://api.anthropic.com");
+    }
+
+    #[test]
+    fn max_output_tokens_wins_over_legacy_max_tokens() {
+        let mut m = ModelConfig {
+            max_tokens: 32000,
+            max_output_tokens: Some(4321),
+            ..Default::default()
+        };
+        assert_eq!(m.resolved_max_tokens(), 4321);
+
+        m.max_output_tokens = None;
+        assert_eq!(m.resolved_max_tokens(), 32000);
+
+        m.max_output_tokens = Some(0);
+        assert_eq!(m.resolved_max_tokens(), 32000);
     }
 
     #[test]
@@ -1467,5 +2062,270 @@ mod tests {
         cfg.model.context_window = Some(1_000_000);
         cfg.context.retrieval_trigger_tokens = 1_234;
         assert_eq!(cfg.effective_trigger(), 1_234);
+    }
+}
+
+#[cfg(test)]
+mod catalog_config_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn packaged_catalogs_load() {
+        assert!(
+            crate::catalog::provider_catalog()["providers"]
+                .as_object()
+                .unwrap()
+                .len()
+                >= 300
+        );
+        assert!(
+            crate::catalog::model_catalog()["models"]
+                .as_object()
+                .unwrap()
+                .len()
+                >= 20
+        );
+    }
+
+    #[test]
+    fn model_key_resolves_catalog_and_provider_override() {
+        let cfg: AgentConfig = serde_json::from_value(json!({
+            "config_version": 3,
+            "model_key": "deepseek",
+            "providers": {"deepseek": {"api_key": "provider-key"}}
+        }))
+        .unwrap();
+        let mut cfg = cfg;
+        cfg.resolve_catalog_defaults();
+        assert_eq!(cfg.model.name, "deepseek-flash");
+        assert_eq!(cfg.model.provider.as_deref(), Some("deepseek"));
+        assert_eq!(cfg.model.api_key.as_deref(), Some("provider-key"));
+        assert!(cfg.model.multimodal);
+        assert!(!cfg.model.video);
+        assert_eq!(
+            cfg.model.base_url.as_deref(),
+            Some("https://api.deepseek.com/v1")
+        );
+    }
+
+    #[test]
+    fn model_override_capabilities_and_source_win() {
+        let cfg: AgentConfig = serde_json::from_value(json!({
+            "config_version": 3,
+            "model_key": "deepseek",
+            "providers": {"deepseek": {"api_key": "k"}},
+            "models": {"deepseek": {"video": true, "audio": true, "pdf": true, "multimodal_source": "user"}}
+        })).unwrap();
+        let mut cfg = cfg;
+        cfg.resolve_catalog_defaults();
+        assert!(cfg.model.video && cfg.model.audio && cfg.model.pdf);
+        assert_eq!(cfg.model.multimodal_source.as_deref(), Some("user"));
+    }
+
+    #[test]
+    fn main_vision_model_falls_back_as_multimodal_model() {
+        let mut cfg = AgentConfig::default();
+        cfg.model.name = "vision-main".into();
+        cfg.model.multimodal = true;
+        cfg.resolve_catalog_defaults();
+        assert_eq!(
+            cfg.multimodal.as_ref().map(|m| m.name.as_str()),
+            Some("vision-main")
+        );
+        assert!(cfg.multimodal.as_ref().unwrap().multimodal);
+    }
+
+    #[test]
+    fn dedicated_multimodal_model_does_not_inherit_main_key() {
+        let cfg: AgentConfig = serde_json::from_value(json!({
+            "model": {"name": "main", "api_key": "sk-main", "base_url": "https://main/v1", "gateway": "openai"},
+            "model_key": "deepseek",
+            "providers": {"deepseek": {"api_key": "sk-main"}},
+            "multimodal_model": "vision-custom",
+            "models": {"vision-custom": {"name": "vision", "provider": "other", "gateway": "openai", "multimodal": true}}
+        })).unwrap();
+        let mut cfg = cfg;
+        cfg.resolve_catalog_defaults();
+        let mm = cfg.multimodal.expect("multimodal");
+        assert_eq!(mm.name, "vision");
+        assert_eq!(mm.api_key, None, "must not leak main model api key");
+        assert!(mm.base_url.is_none(), "must not leak main model base url");
+        assert!(mm.multimodal);
+    }
+
+    #[test]
+    fn model_specific_key_and_base_url_win_provider_override() {
+        let mut cfg: AgentConfig = serde_json::from_value(json!({
+            "config_version": 3,
+            "model_key": "deepseek",
+            "providers": {"deepseek": {"api_key": "sk-provider", "base_url": "https://provider.example/v1"}},
+            "models": {"deepseek": {"api_key": "sk-model", "base_url": "https://model.example/v1"}}
+        })).unwrap();
+        cfg.resolve_catalog_defaults();
+        assert_eq!(cfg.model.api_key.as_deref(), Some("sk-model"));
+        assert_eq!(
+            cfg.model.base_url.as_deref(),
+            Some("https://model.example/v1")
+        );
+    }
+
+    #[test]
+    fn provider_override_wins_over_flat_legacy_model() {
+        let mut cfg: AgentConfig = serde_json::from_value(json!({
+            "config_version": 3,
+            "model_key": "deepseek",
+            "model": {"api_key": "sk-flat", "base_url": "https://flat.example/v1"},
+            "providers": {"deepseek": {"api_key": "sk-provider", "base_url": "https://provider.example/v1"}}
+        })).unwrap();
+        cfg.resolve_catalog_defaults();
+        assert_eq!(cfg.model.api_key.as_deref(), Some("sk-provider"));
+        assert_eq!(
+            cfg.model.base_url.as_deref(),
+            Some("https://provider.example/v1")
+        );
+    }
+
+    #[test]
+    fn legacy_flat_config_is_not_overwritten() {
+        let mut cfg: AgentConfig = serde_json::from_value(json!({
+            "model": {"name": "legacy-model", "api_key": "legacy-key", "base_url": "https://legacy/v1", "gateway": "anthropic"}
+        })).unwrap();
+        cfg.resolve_catalog_defaults();
+        assert_eq!(cfg.model.name, "legacy-model");
+        assert_eq!(cfg.model.api_key.as_deref(), Some("legacy-key"));
+        assert_eq!(cfg.model.gateway, Gateway::Anthropic);
+    }
+
+    #[test]
+    fn custom_model_name_recovers_catalog_multimodal_capability() {
+        let mut cfg: AgentConfig = serde_json::from_str(
+            r#"{
+            "config_version": 3,
+            "model_key": "custom_flash",
+            "default_model": "custom_flash",
+            "models": {
+                "custom_flash": {
+                    "name": "deepseek-flash",
+                    "gateway": "openai",
+                    "multimodal": false,
+                    "multimodal_source": "user"
+                }
+            }
+        }"#,
+        )
+        .unwrap();
+        cfg.resolve_catalog_defaults();
+        assert!(cfg.model.multimodal);
+        assert_eq!(cfg.model.multimodal_source.as_deref(), Some("catalog-name"));
+    }
+
+    #[test]
+    fn multimodal_main_wins_over_auto_selected_vision_model() {
+        let mut cfg: AgentConfig = serde_json::from_str(r#"{
+            "config_version": 3,
+            "model": {"name": "vision-main", "api_key": "sk-main", "gateway": "openai", "multimodal": true},
+            "providers": {"deepseek": {"api_key": "sk-provider"}}
+        }"#).unwrap();
+        cfg.resolve_catalog_defaults();
+        assert_eq!(
+            cfg.multimodal.as_ref().map(|m| m.name.as_str()),
+            Some("vision-main")
+        );
+    }
+
+    #[test]
+    fn auto_selects_available_vision_model_when_main_is_text_only() {
+        let mut cfg: AgentConfig = serde_json::from_str(r#"{
+            "config_version": 3,
+            "model": {"name": "text-only", "api_key": "sk-main", "gateway": "openai", "multimodal": false},
+            "providers": {"deepseek": {"api_key": "sk-provider"}}
+        }"#).unwrap();
+        cfg.resolve_catalog_defaults();
+        let mm = cfg.multimodal.expect("auto-selected vision model");
+        assert!(mm.multimodal);
+        assert_eq!(mm.name, "deepseek-flash");
+        assert!(mm.api_key.is_some());
+    }
+
+    #[test]
+    fn explicit_multimodal_model_wins_over_auto_selection() {
+        let mut cfg: AgentConfig = serde_json::from_str(r#"{
+            "config_version": 3,
+            "model": {"name": "text-only", "api_key": "sk-main", "gateway": "openai", "multimodal": false},
+            "providers": {"deepseek": {"api_key": "sk-provider"}},
+            "multimodal_model": "custom_vision",
+            "models": {"custom_vision": {"name": "my-vision", "gateway": "openai", "multimodal": true, "api_key": "sk-v"}}
+        }"#).unwrap();
+        cfg.resolve_catalog_defaults();
+        assert_eq!(
+            cfg.multimodal.as_ref().map(|m| m.name.as_str()),
+            Some("my-vision")
+        );
+    }
+
+    #[test]
+    fn no_available_vision_model_leaves_auto_route_empty() {
+        let mut cfg: AgentConfig = serde_json::from_str(r#"{
+            "config_version": 3,
+            "model": {"name": "text-only", "api_key": "sk-main", "gateway": "openai", "multimodal": false}
+        }"#).unwrap();
+        cfg.resolve_catalog_defaults();
+        assert!(cfg.multimodal.is_none());
+    }
+
+    #[test]
+    fn summary_context_defaults_and_camelcase_aliases() {
+        let defaults = ContextConfig::default();
+        assert_eq!(defaults.summary_mode, "adaptive");
+        assert_eq!(defaults.summary_min_shadow_tokens, 30_000);
+        assert_eq!(defaults.summary_max_tokens, 2_000);
+        assert!(defaults.summary_model.is_empty());
+
+        let mut cfg: AgentConfig = serde_json::from_str(
+            r#"{
+            "context": {
+                "summaryMode": "always",
+                "summaryMinShadowTokens": "12345",
+                "summaryMaxTokens": 512,
+                "summaryModel": "cheap"
+            }
+        }"#,
+        )
+        .unwrap();
+        cfg.apply_compat_defaults();
+        assert_eq!(cfg.context.summary_mode, "always");
+        assert_eq!(cfg.context.summary_min_shadow_tokens, 12_345);
+        assert_eq!(cfg.context.summary_max_tokens, 512);
+        assert_eq!(cfg.context.summary_model, "cheap");
+
+        let mut invalid: AgentConfig =
+            serde_json::from_str(r#"{"context":{"summary_mode":"bogus"}}"#).unwrap();
+        invalid.apply_compat_defaults();
+        assert_eq!(invalid.context.summary_mode, "adaptive");
+    }
+
+    #[test]
+    fn summary_model_route_resolves_when_configured() {
+        let mut cfg: AgentConfig = serde_json::from_str(
+            r#"{
+            "model_key": "deepseek",
+            "providers": {"deepseek": {"api_key": "sk-main"}},
+            "context": {"summary_model": "deepseek"}
+        }"#,
+        )
+        .unwrap();
+        cfg.resolve_catalog_defaults();
+        let summary = cfg.resolve_summary_model().expect("summary model");
+        assert_eq!(summary.name, "deepseek-flash");
+        assert!(summary.api_key.is_some());
+
+        // Flat/current model name is also an acceptable summary route key.
+        cfg.context.summary_model = cfg.model.name.clone();
+        let flat = cfg.resolve_summary_model().expect("flat summary route");
+        assert_eq!(flat.name, cfg.model.name);
+
+        cfg.context.summary_model.clear();
+        assert!(cfg.resolve_summary_model().is_none());
     }
 }

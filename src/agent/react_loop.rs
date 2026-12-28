@@ -9,7 +9,7 @@
 
 use crate::agent::compact::estimate_messages_tokens;
 use crate::agent::retrieval::RetrievalState;
-use crate::config::AgentConfig;
+use crate::config::{AgentConfig, ContextConfig};
 use crate::error::{AacodeError, Result};
 use crate::llm::types::{ChatMessage, ToolCall};
 use crate::llm::LlmClient;
@@ -66,6 +66,8 @@ impl RunResult {
 /// The ReAct loop driver. Borrows the collaborators for the duration of a run.
 pub struct ReactLoop<'a> {
     pub llm: &'a dyn LlmClient,
+    /// Optional dedicated summary-model client. None = summarize with main llm.
+    pub summary_llm: Option<&'a dyn LlmClient>,
     pub tools: &'a ToolRegistry,
     pub config: &'a AgentConfig,
     /// Preformatted native tools for the active gateway.
@@ -81,10 +83,16 @@ impl<'a> ReactLoop<'a> {
     ) -> Self {
         ReactLoop {
             llm,
+            summary_llm: None,
             tools,
             config,
             native_tools,
         }
+    }
+
+    pub fn with_summary_llm(mut self, summary_llm: Option<&'a dyn LlmClient>) -> Self {
+        self.summary_llm = summary_llm;
+        self
     }
 
     /// Run the loop. `messages` starts with the system prompt + history + task.
@@ -123,7 +131,20 @@ impl<'a> ReactLoop<'a> {
         let mut last_text = String::new();
 
         for iteration in 0..self.config.max_iterations {
+            if let Some(manager) = self.tools.subagent_manager() {
+                for event in manager.drain_events() {
+                    emitter.emit_line(&event.to_string());
+                }
+                for report in manager.drain_reports() {
+                    let msg = ChatMessage::system(format!("[Subagent report]\n{}", report));
+                    let _ = session.add_message(SessionMessage::from_chat(&msg));
+                    messages.push(msg);
+                }
+            }
             if cancel.load(Ordering::SeqCst) {
+                if let Some(manager) = self.tools.subagent_manager() {
+                    manager.cancel_all();
+                }
                 emitter.error("cancelled");
                 return Ok(RunResult {
                     status: RunStatus::Cancelled,
@@ -135,8 +156,47 @@ impl<'a> ReactLoop<'a> {
             // Build the model view (does not mutate stored messages). Older
             // history is omitted at a frozen cutoff and stays retrievable via
             // the history tools.
-            let (mut view, compacted, mut tokens, checkpoint_changed) =
+            let old_checkpoint = retrieval.checkpoint.clone();
+            let old_cutoff = old_checkpoint.as_ref().map(|c| c.cutoff_index).unwrap_or(0);
+            let old_stub = old_checkpoint
+                .as_ref()
+                .map(|c| c.stub.clone())
+                .unwrap_or_default();
+            let old_summary = old_checkpoint.as_ref().and_then(|c| c.summary.clone());
+            let (mut view, compacted, mut tokens, mut checkpoint_changed) =
                 retrieval.model_view(&messages, &context_cfg, &project_path, &session_id);
+            let new_cutoff = retrieval
+                .checkpoint
+                .as_ref()
+                .map(|c| c.cutoff_index)
+                .unwrap_or(0);
+            if new_cutoff > old_cutoff
+                && self
+                    .maybe_attach_summary(
+                        &mut retrieval,
+                        &messages,
+                        &context_cfg,
+                        old_cutoff,
+                        &old_stub,
+                        old_summary.as_deref(),
+                        cancel,
+                    )
+                    .await
+            {
+                if let Some(cp) = retrieval.checkpoint.as_ref() {
+                    let latest_user = messages
+                        .iter()
+                        .rposition(|m| crate::agent::retrieval::is_real_user_message(m));
+                    view = crate::agent::retrieval::render_retrieval_view(
+                        &messages,
+                        cp.cutoff_index,
+                        latest_user,
+                        &cp.stub,
+                    );
+                    tokens = crate::agent::compact::estimate_messages_tokens(&view);
+                }
+                checkpoint_changed = true;
+            }
             if checkpoint_changed {
                 let _ = session.set_context_checkpoint(retrieval.to_value());
             }
@@ -156,6 +216,22 @@ impl<'a> ReactLoop<'a> {
             // loop never creates broken tool_calls/tool pairings on its own.
             if compacted {
                 crate::agent::sanitize::sanitize_history(&mut view);
+            }
+            let trusted_review_ids = crate::llm::media::trusted_read_image_tool_call_ids(&view);
+            for m in view.iter_mut() {
+                if m.role == "user" && m.content.contains("[[aacode-attachment:") {
+                    m.content = crate::llm::media::render_for_model(&m.content);
+                }
+                if m.role == "tool"
+                    && m.content.contains("[[aacode-read-image:")
+                    && m.tool_call_id
+                        .as_ref()
+                        .map(|id| trusted_review_ids.contains(id))
+                        .unwrap_or(false)
+                {
+                    m.content =
+                        crate::llm::media::resolve_read_image_markers(&m.content, &project_path);
+                }
             }
 
             let mut response = self
@@ -178,8 +254,27 @@ impl<'a> ReactLoop<'a> {
                     retry_cfg.retrieval_trigger_tokens = target;
                     retry_cfg.retrieval_keep_tokens =
                         context_cfg.retrieval_keep_tokens.min(target / 2).max(1);
-                    let (retry_view, retry_changed, retry_tokens, _) =
+                    let (mut retry_view, retry_changed, retry_tokens, _) =
                         retrieval.model_view(&messages, &retry_cfg, &project_path, &session_id);
+                    let trusted_retry_ids =
+                        crate::llm::media::trusted_read_image_tool_call_ids(&retry_view);
+                    for m in retry_view.iter_mut() {
+                        if m.role == "user" && m.content.contains("[[aacode-attachment:") {
+                            m.content = crate::llm::media::render_for_model(&m.content);
+                        }
+                        if m.role == "tool"
+                            && m.content.contains("[[aacode-read-image:")
+                            && m.tool_call_id
+                                .as_ref()
+                                .map(|id| trusted_retry_ids.contains(id))
+                                .unwrap_or(false)
+                        {
+                            m.content = crate::llm::media::resolve_read_image_markers(
+                                &m.content,
+                                &project_path,
+                            );
+                        }
+                    }
                     if retry_view.len() < view.len() {
                         if retry_changed {
                             let _ = session.set_context_checkpoint(retrieval.to_value());
@@ -200,6 +295,9 @@ impl<'a> ReactLoop<'a> {
             let resp = match response {
                 Ok(r) => r,
                 Err(AacodeError::Cancelled) => {
+                    if let Some(manager) = self.tools.subagent_manager() {
+                        manager.cancel_all();
+                    }
                     emitter.error("cancelled");
                     return Ok(RunResult {
                         status: RunStatus::Cancelled,
@@ -208,6 +306,9 @@ impl<'a> ReactLoop<'a> {
                     });
                 }
                 Err(e) => {
+                    if let Some(manager) = self.tools.subagent_manager() {
+                        manager.cancel_all();
+                    }
                     let classified = classify_api_error(&e);
                     emitter.error(&classified);
                     return Ok(RunResult {
@@ -277,10 +378,12 @@ impl<'a> ReactLoop<'a> {
                     .unwrap_or(tokens);
                 event["context_tokens"] = serde_json::json!(context_for_display);
                 event["context_window"] = serde_json::json!(context_cfg.max_context_tokens);
-                event["context_trigger_tokens"] = serde_json::json!(context_cfg.max_context_tokens);
+                event["context_trigger_tokens"] =
+                    serde_json::json!(context_cfg.retrieval_trigger_tokens);
                 if let Some(cp) = retrieval.checkpoint.as_ref() {
                     event["retrieval_cutoff"] = serde_json::json!(cp.cutoff_index);
                     event["retrieval_stub_chars"] = serde_json::json!(cp.stub.chars().count());
+                    event["summary"] = serde_json::json!(cp.summary.is_some());
                 }
                 let _ = session.record_usage(&event);
                 if let Some(summary) = session.current_summary() {
@@ -318,6 +421,23 @@ impl<'a> ReactLoop<'a> {
 
             // Completion: no tool calls.
             if resp.tool_calls.is_empty() {
+                if let Some(manager) = self.tools.subagent_manager() {
+                    if manager.has_pending() {
+                        manager.collect(None, true, None).await;
+                    }
+                    let reports = manager.drain_reports();
+                    if !reports.is_empty() {
+                        for event in manager.drain_events() {
+                            emitter.emit_line(&event.to_string());
+                        }
+                        for report in reports {
+                            let msg = ChatMessage::system(format!("[Subagent report]\n{}", report));
+                            let _ = session.add_message(SessionMessage::from_chat(&msg));
+                            messages.push(msg);
+                        }
+                        continue;
+                    }
+                }
                 // If the response was truncated (max_tokens / length), the
                 // model may have intended to output tool calls that got cut
                 // off. Inject a continuation so the model can keep going.
@@ -559,6 +679,95 @@ impl<'a> ReactLoop<'a> {
             iterations: self.config.max_iterations,
             final_text: last_text,
         })
+    }
+
+    async fn maybe_attach_summary(
+        &self,
+        retrieval: &mut crate::agent::retrieval::RetrievalState,
+        messages: &[ChatMessage],
+        cfg: &ContextConfig,
+        old_cutoff: usize,
+        old_stub: &str,
+        old_summary: Option<&str>,
+        cancel: &AtomicBool,
+    ) -> bool {
+        let new_cutoff = retrieval
+            .checkpoint
+            .as_ref()
+            .map(|c| c.cutoff_index)
+            .unwrap_or(0);
+        if new_cutoff <= old_cutoff {
+            return false;
+        }
+        let mode = crate::agent::summary::normalize_summary_mode(&cfg.summary_mode);
+        if mode == crate::agent::summary::SUMMARY_MODE_OFF && old_summary.is_none() {
+            return false;
+        }
+        let prefix =
+            crate::agent::summary::build_summary_prefix(messages, old_cutoff, new_cutoff, old_stub);
+        let shadow = crate::agent::summary::shadow_tokens(&prefix);
+        let max_input = cfg
+            .max_context_tokens
+            .saturating_sub(cfg.summary_max_tokens.max(1))
+            .saturating_sub(cfg.headroom_tokens)
+            .max(1);
+        let prefix = crate::agent::summary::trim_summary_prefix(prefix, max_input);
+        let should_summarize = mode == crate::agent::summary::SUMMARY_MODE_ALWAYS
+            || (mode == crate::agent::summary::SUMMARY_MODE_ADAPTIVE
+                && shadow >= cfg.summary_min_shadow_tokens);
+        let mut summary: Option<String> = None;
+        if should_summarize && prefix.len() > 1 {
+            summary = self.generate_summary(&prefix, cancel).await;
+        }
+        if summary.is_none() {
+            summary = old_summary.map(str::to_string);
+        }
+        let Some(summary) = summary else {
+            return false;
+        };
+        if let Some(cp) = retrieval.checkpoint.as_mut() {
+            let base_stub = cp.stub.clone();
+            cp.stub = format!(
+                "{}\n\n{}",
+                crate::agent::summary::frame_summary(&summary),
+                base_stub
+            );
+            cp.summary = Some(summary);
+            return true;
+        }
+        false
+    }
+
+    async fn generate_summary(
+        &self,
+        prefix: &[ChatMessage],
+        cancel: &AtomicBool,
+    ) -> Option<String> {
+        let llm = self.summary_llm.unwrap_or(self.llm);
+        let mut messages = crate::agent::summary::build_summary_messages(
+            prefix,
+            crate::agent::summary::SUMMARY_INSTRUCTION,
+        );
+        let sink = CollectingSink::new(false);
+        for attempt in 0..2 {
+            if cancel.load(Ordering::SeqCst) {
+                return None;
+            }
+            let response = match llm.chat_stream(&messages, &[], &sink, cancel).await {
+                Ok(r) => r,
+                Err(_) => return None,
+            };
+            let candidate = response.text.trim().to_string();
+            if crate::agent::summary::validate_summary(&candidate) {
+                return Some(candidate);
+            }
+            if attempt == 0 {
+                messages.push(ChatMessage::user(
+                    "Your previous answer did not contain every required Markdown section. Repeat the checkpoint using the exact section headings, keeping every section and writing (none) for empty ones.",
+                ));
+            }
+        }
+        None
     }
 
     /// Call the model with retry on transient (network/5xx/timeout) errors.
@@ -1572,6 +1781,7 @@ mod tests {
         let mut reg = ToolRegistry::new();
         reg.register(Box::new(EchoTool));
         let cfg = AgentConfig::default();
+        let expected_trigger = cfg.effective_trigger().min(cfg.effective_hard_input());
         let loop_ = ReactLoop::new(&llm, &reg, &cfg, vec![]);
         let proj = tmp_proj();
         let mut sm = SessionManager::new(&proj);
@@ -1603,7 +1813,7 @@ mod tests {
             summary.context_tokens, 1000,
             "display context must use provider prompt"
         );
-        assert_eq!(summary.context_trigger_tokens, summary.context_window);
+        assert_eq!(summary.context_trigger_tokens, expected_trigger as u64);
     }
 
     #[tokio::test]
@@ -2786,6 +2996,339 @@ mod tests {
             "cancel should be prompt, took {:?}",
             start.elapsed()
         );
+    }
+
+    fn valid_summary_text() -> String {
+        crate::agent::summary::SUMMARY_TEMPLATE_SECTIONS
+            .iter()
+            .map(|s| format!("{s}\n- test item"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn summary_cfg() -> AgentConfig {
+        let mut cfg = AgentConfig::default();
+        cfg.max_iterations = 2;
+        cfg.context.max_context_tokens = 2_000_000;
+        cfg.context.retrieval_trigger_tokens = 50;
+        cfg.context.retrieval_keep_tokens = 40;
+        cfg.context.retrieval_keep_min_rounds = 1;
+        cfg.context.retrieval_keep_recent_user_messages = 1;
+        cfg.context.summary_max_tokens = 2_000;
+        cfg
+    }
+
+    fn summary_history() -> Vec<ChatMessage> {
+        let mut msgs = vec![ChatMessage::system("SYS")];
+        for i in 0..20 {
+            msgs.push(ChatMessage::user(format!("task {i} {}", "x".repeat(120))));
+            msgs.push(ChatMessage::assistant("ok"));
+        }
+        msgs
+    }
+
+    #[tokio::test]
+    async fn summary_is_generated_attached_after_system_and_history_preserved() {
+        let mut cfg = summary_cfg();
+        cfg.context.summary_mode = "always".into();
+        cfg.context.summary_min_shadow_tokens = 0;
+        let llm = RecordingLlm {
+            responses: Mutex::new(vec![
+                LlmResponse {
+                    text: valid_summary_text(),
+                    ..Default::default()
+                },
+                LlmResponse {
+                    text: "done".into(),
+                    ..Default::default()
+                },
+            ]),
+            seen: Mutex::new(vec![]),
+        };
+        let reg = ToolRegistry::new();
+        let loop_ = ReactLoop::new(&llm, &reg, &cfg, vec![]);
+        let proj = tmp_proj();
+        let mut sm = SessionManager::new(&proj);
+        sm.create_session("summary", None).unwrap();
+        let msgs = summary_history();
+        let before = msgs.clone();
+        let sink = CollectingSink::new(false);
+        let cancel = AtomicBool::new(false);
+        let res = loop_.run(msgs, &mut sm, &sink, &cancel).await.unwrap();
+        assert_eq!(res.status, RunStatus::Completed);
+
+        let seen = llm.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2, "summary call + main call");
+        assert!(seen[0]
+            .last()
+            .map(|m| m.content.contains("compaction engine"))
+            .unwrap_or(false));
+        let main_view = &seen[1];
+        assert!(main_view.len() < before.len());
+        assert_eq!(main_view[0].role, "system");
+        assert_eq!(main_view[1].role, "user");
+        assert!(main_view[1]
+            .content
+            .contains(crate::agent::summary::SUMMARY_OPEN_TAG));
+        assert!(main_view[1]
+            .content
+            .contains("## Primary Request and Intent"));
+        assert!(main_view[1].content.contains("<conversation-checkpoint>"));
+        assert_eq!(
+            main_view[1]
+                .content
+                .matches(crate::agent::summary::SUMMARY_OPEN_TAG)
+                .count(),
+            1
+        );
+
+        let cp = sm.context_checkpoint().expect("checkpoint persisted");
+        assert!(cp["cutoff_index"].as_u64().unwrap() > 0);
+        assert!(cp["summary"]
+            .as_str()
+            .unwrap()
+            .contains("## Primary Request and Intent"));
+        assert!(cp["stub"]
+            .as_str()
+            .unwrap()
+            .contains(crate::agent::summary::SUMMARY_OPEN_TAG));
+        // The original full history input is untouched (view-only trimming).
+        let expected = summary_history();
+        assert_eq!(before.len(), expected.len());
+        assert_eq!(before[0].content, expected[0].content);
+        assert_eq!(
+            before[before.len() - 1].content,
+            expected[expected.len() - 1].content
+        );
+    }
+
+    #[tokio::test]
+    async fn adaptive_summary_skips_below_threshold_and_off_never_summarizes() {
+        for (mode, min_shadow) in [("adaptive", 10_000_000usize), ("off", 0usize)] {
+            let mut cfg = summary_cfg();
+            cfg.context.summary_mode = mode.into();
+            cfg.context.summary_min_shadow_tokens = min_shadow;
+            let llm = RecordingLlm {
+                responses: Mutex::new(vec![LlmResponse {
+                    text: "done".into(),
+                    ..Default::default()
+                }]),
+                seen: Mutex::new(vec![]),
+            };
+            let reg = ToolRegistry::new();
+            let loop_ = ReactLoop::new(&llm, &reg, &cfg, vec![]);
+            let proj = tmp_proj();
+            let mut sm = SessionManager::new(&proj);
+            sm.create_session("no-summary", None).unwrap();
+            let sink = CollectingSink::new(false);
+            let cancel = AtomicBool::new(false);
+            let res = loop_
+                .run(summary_history(), &mut sm, &sink, &cancel)
+                .await
+                .unwrap();
+            assert_eq!(res.status, RunStatus::Completed);
+            let seen = llm.seen.lock().unwrap();
+            assert_eq!(seen.len(), 1, "mode {mode} must not issue summary call");
+            assert!(seen[0][1].content.starts_with("<conversation-checkpoint>"));
+            let cp = sm.context_checkpoint().expect("checkpoint");
+            assert!(cp.get("summary").is_none() || cp["summary"].is_null());
+        }
+    }
+
+    #[tokio::test]
+    async fn previous_summary_is_carried_when_adaptive_does_not_retrigger() {
+        let mut cfg = summary_cfg();
+        cfg.context.summary_mode = "adaptive".into();
+        cfg.context.summary_min_shadow_tokens = 10_000_000;
+        let llm = RecordingLlm {
+            responses: Mutex::new(vec![LlmResponse {
+                text: "done".into(),
+                ..Default::default()
+            }]),
+            seen: Mutex::new(vec![]),
+        };
+        let reg = ToolRegistry::new();
+        let loop_ = ReactLoop::new(&llm, &reg, &cfg, vec![]);
+        let proj = tmp_proj();
+        let mut sm = SessionManager::new(&proj);
+        sm.create_session("carry", None).unwrap();
+        sm.set_context_checkpoint(Some(serde_json::json!({
+            "cutoff_index": 2,
+            "stub": "<conversation-checkpoint>OLD</conversation-checkpoint>",
+            "session_id": "carry",
+            "summary": "OLD SUMMARY"
+        })))
+        .unwrap();
+        let sink = CollectingSink::new(false);
+        let cancel = AtomicBool::new(false);
+        let res = loop_
+            .run(summary_history(), &mut sm, &sink, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(res.status, RunStatus::Completed);
+        let seen = llm.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0][1]
+            .content
+            .contains(crate::agent::summary::SUMMARY_OPEN_TAG));
+        assert!(seen[0][1].content.contains("OLD SUMMARY"));
+        let cp = sm.context_checkpoint().expect("checkpoint");
+        assert_eq!(cp["summary"].as_str(), Some("OLD SUMMARY"));
+    }
+
+    #[tokio::test]
+    async fn dedicated_summary_model_is_used_without_main_llm_tools() {
+        let mut cfg = summary_cfg();
+        cfg.context.summary_mode = "always".into();
+        cfg.context.summary_min_shadow_tokens = 0;
+        let main_llm = RecordingLlm {
+            responses: Mutex::new(vec![LlmResponse {
+                text: "done".into(),
+                ..Default::default()
+            }]),
+            seen: Mutex::new(vec![]),
+        };
+        let summary_llm = RecordingLlm {
+            responses: Mutex::new(vec![LlmResponse {
+                text: valid_summary_text(),
+                ..Default::default()
+            }]),
+            seen: Mutex::new(vec![]),
+        };
+        let reg = ToolRegistry::new();
+        let loop_ =
+            ReactLoop::new(&main_llm, &reg, &cfg, vec![]).with_summary_llm(Some(&summary_llm));
+        let proj = tmp_proj();
+        let mut sm = SessionManager::new(&proj);
+        sm.create_session("separate-summary", None).unwrap();
+        let sink = CollectingSink::new(false);
+        let cancel = AtomicBool::new(false);
+        let res = loop_
+            .run(summary_history(), &mut sm, &sink, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(res.status, RunStatus::Completed);
+        assert_eq!(
+            main_llm.seen.lock().unwrap().len(),
+            1,
+            "main gets only main call"
+        );
+        assert_eq!(
+            summary_llm.seen.lock().unwrap().len(),
+            1,
+            "summary route gets one call"
+        );
+        let main_first = &main_llm.seen.lock().unwrap()[0];
+        assert!(main_first[1]
+            .content
+            .contains(crate::agent::summary::SUMMARY_OPEN_TAG));
+    }
+
+    #[tokio::test]
+    async fn summary_checkpoint_resume_does_not_regenerate_summary() {
+        let mut cfg = summary_cfg();
+        cfg.context.summary_mode = "always".into();
+        cfg.context.summary_min_shadow_tokens = 0;
+        let llm1 = RecordingLlm {
+            responses: Mutex::new(vec![
+                LlmResponse {
+                    text: valid_summary_text(),
+                    ..Default::default()
+                },
+                LlmResponse {
+                    text: "done".into(),
+                    ..Default::default()
+                },
+            ]),
+            seen: Mutex::new(vec![]),
+        };
+        let reg = ToolRegistry::new();
+        let loop1 = ReactLoop::new(&llm1, &reg, &cfg, vec![]);
+        let proj = tmp_proj();
+        let mut sm1 = SessionManager::new(&proj);
+        sm1.create_session("resume-summary", None).unwrap();
+        let sink = CollectingSink::new(false);
+        let cancel = AtomicBool::new(false);
+        loop1
+            .run(summary_history(), &mut sm1, &sink, &cancel)
+            .await
+            .unwrap();
+        let saved_cp = sm1.context_checkpoint().expect("checkpoint persisted");
+        let cutoff = saved_cp["cutoff_index"].as_u64().unwrap();
+        let summary = saved_cp["summary"].as_str().unwrap().to_string();
+        assert_eq!(llm1.seen.lock().unwrap().len(), 2);
+
+        // Simulated restart: fresh session manager + fresh loop with only one
+        // scripted response (main). A summary call would consume it and fail.
+        let llm2 = RecordingLlm {
+            responses: Mutex::new(vec![LlmResponse {
+                text: "done again".into(),
+                ..Default::default()
+            }]),
+            seen: Mutex::new(vec![]),
+        };
+        let loop2 = ReactLoop::new(&llm2, &reg, &cfg, vec![]);
+        let mut sm2 = SessionManager::new(&proj);
+        sm2.create_session("resume-summary", None).unwrap();
+        sm2.set_context_checkpoint(Some(saved_cp)).unwrap();
+        let res = loop2
+            .run(summary_history(), &mut sm2, &sink, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(res.status, RunStatus::Completed);
+        let seen2 = llm2.seen.lock().unwrap();
+        assert_eq!(seen2.len(), 1, "resume must not regenerate summary");
+        assert!(seen2[0][1]
+            .content
+            .contains(crate::agent::summary::SUMMARY_OPEN_TAG));
+        assert!(seen2[0][1].content.contains(&summary));
+        let cp2 = sm2.context_checkpoint().expect("checkpoint restored");
+        assert_eq!(cp2["cutoff_index"].as_u64().unwrap(), cutoff);
+        assert_eq!(cp2["summary"].as_str().unwrap(), summary);
+    }
+
+    #[tokio::test]
+    async fn invalid_summary_falls_back_to_deterministic_stub() {
+        let mut cfg = summary_cfg();
+        cfg.context.summary_mode = "always".into();
+        cfg.context.summary_min_shadow_tokens = 0;
+        let llm = RecordingLlm {
+            responses: Mutex::new(vec![
+                LlmResponse {
+                    text: "bad summary".into(),
+                    ..Default::default()
+                },
+                LlmResponse {
+                    text: "still bad".into(),
+                    ..Default::default()
+                },
+                LlmResponse {
+                    text: "done".into(),
+                    ..Default::default()
+                },
+            ]),
+            seen: Mutex::new(vec![]),
+        };
+        let reg = ToolRegistry::new();
+        let loop_ = ReactLoop::new(&llm, &reg, &cfg, vec![]);
+        let proj = tmp_proj();
+        let mut sm = SessionManager::new(&proj);
+        sm.create_session("bad-summary", None).unwrap();
+        let sink = CollectingSink::new(false);
+        let cancel = AtomicBool::new(false);
+        let res = loop_
+            .run(summary_history(), &mut sm, &sink, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(res.status, RunStatus::Completed);
+        let seen = llm.seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "two invalid summary attempts + main");
+        assert!(seen[2][1].content.starts_with("<conversation-checkpoint>"));
+        assert!(!seen[2][1]
+            .content
+            .contains(crate::agent::summary::SUMMARY_OPEN_TAG));
+        let cp = sm.context_checkpoint().expect("checkpoint");
+        assert!(cp.get("summary").is_none() || cp["summary"].is_null());
     }
 }
 

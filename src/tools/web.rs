@@ -1210,8 +1210,7 @@ impl Tool for FetchUrlTool {
             .timeout(Duration::from_secs_f64(timeout as f64))
             .send()
             .await;
-        let mut content_type = String::new();
-        let (status, body) = match resp {
+        let (status, body, content_type) = match resp {
             Ok(r) => {
                 let status = r.status().as_u16();
                 let ctype = r
@@ -1220,7 +1219,6 @@ impl Tool for FetchUrlTool {
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("")
                     .to_string();
-                content_type = ctype.clone();
                 let bytes = match r.bytes().await {
                     Ok(b) => b,
                     Err(e) => {
@@ -1233,7 +1231,7 @@ impl Tool for FetchUrlTool {
                         .to_string());
                     }
                 };
-                (status, decode_body(&bytes, &ctype))
+                (status, decode_body(&bytes, &ctype), ctype)
             }
             Err(e) => {
                 let (kind, retryable, detail) = classify_reqwest_error(&e);

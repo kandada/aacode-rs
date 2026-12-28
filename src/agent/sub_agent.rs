@@ -45,9 +45,9 @@ pub async fn run_sub_agent(
     // to the persisted session content.
     let messages = vec![ChatMessage::system(system_prompt), ChatMessage::user(task)];
 
-    // Sub-agents use fewer iterations by default.
+    // Dedicated child iteration cap (Python max_sub_agent_iterations=100).
     let mut sub_cfg = config.clone();
-    sub_cfg.max_iterations = config.max_iterations.min(15);
+    sub_cfg.max_iterations = config.max_subagent_iterations.max(1);
 
     let loop_ = ReactLoop::new(llm, registry, &sub_cfg, native);
     let result = loop_

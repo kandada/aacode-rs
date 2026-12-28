@@ -1,0 +1,49 @@
+{
+  "tool_profiles": {
+    "core": [
+      "add_execution_record",
+      "add_todo_item",
+      "call_tool",
+      "cancel_task",
+      "collect_tasks",
+      "delegate_task",
+      "get_task_status",
+      "get_todo_summary",
+      "get_tool_schema",
+      "list_todo_files",
+      "list_tool_schemas",
+      "mark_todo_completed",
+      "read_history",
+      "run_shell",
+      "run_skills",
+      "search_history",
+      "update_todo_item"
+    ],
+    "auto": [
+      "add_execution_record",
+      "add_todo_item",
+      "call_tool",
+      "cancel_task",
+      "collect_tasks",
+      "delegate_task",
+      "fetch_url",
+      "get_task_status",
+      "get_todo_summary",
+      "get_tool_schema",
+      "list_todo_files",
+      "list_tool_schemas",
+      "mark_todo_completed",
+      "read_history",
+      "read_image",
+      "run_shell",
+      "run_skills",
+      "search_history",
+      "search_web",
+      "understand_image",
+      "update_todo_item"
+    ],
+    "optional": [
+      "fetch_rendered"
+    ]
+  }
+}

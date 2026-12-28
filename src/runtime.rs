@@ -42,6 +42,9 @@ pub struct AgentRuntime {
     pub config: AgentConfig,
     pub project_path: PathBuf,
     pub backend: Arc<dyn ShellBackend>,
+    /// Optional host-owned cancellation flag (FFI passes its handle cancel
+    /// token so sub-agent managers can observe abort without polling).
+    pub cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// Resolve the effective backend kind from config + platform.
@@ -58,6 +61,7 @@ impl AgentRuntime {
     /// shell backend. The native backend needs no setup; the fastshell backend
     /// initializes a VFS sandbox + embedded CPython.
     pub fn init(mut config: AgentConfig, project_path: PathBuf) -> Result<Self> {
+        config.resolve_catalog_defaults();
         config.apply_flat_context();
         config.apply_compat_defaults();
         // (c) 2026 xiefujin <490021684@qq.com> — GPL-3.0
@@ -93,6 +97,7 @@ impl AgentRuntime {
             config,
             project_path,
             backend,
+            cancel_flag: None,
         })
     }
 
@@ -104,6 +109,7 @@ impl AgentRuntime {
         project_path: PathBuf,
         fs: Arc<Mutex<Fastshell>>,
     ) -> Self {
+        config.resolve_catalog_defaults();
         config.apply_flat_context();
         config.apply_compat_defaults();
         if config.model.request_timeout_secs.is_none() {
@@ -118,7 +124,13 @@ impl AgentRuntime {
             config,
             project_path,
             backend: Arc::new(FastshellBackend::new(fs)),
+            cancel_flag: None,
         }
+    }
+
+    pub fn with_cancel_flag(mut self, flag: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.cancel_flag = Some(flag);
+        self
     }
 
     /// Which backend is active (for diagnostics).
@@ -165,11 +177,14 @@ impl AgentRuntime {
             let _ = session.switch_session(id);
         }
 
-        let agent = MainAgent::new(
+        let mut agent = MainAgent::new(
             self.config.clone(),
             self.project_path.clone(),
             self.backend.clone(),
         );
+        if let Some(flag) = self.cancel_flag.clone() {
+            agent = agent.with_cancel_flag(flag);
+        }
         agent.execute(task, &mut session, emitter, cancel).await
     }
 }

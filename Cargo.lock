@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "aacode-rs"
-version = "1.8.9"
+version = "1.8.20"
 dependencies = [
  "base64",
  "fastshell",

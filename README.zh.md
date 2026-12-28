@@ -361,6 +361,10 @@ Copyright (c) 2024-2026 xiefujin <490021684@qq.com>. All rights reserved.
 
 本项目为 xiefujin（github：[kandada](https://github.com/kandada)，邮箱：490021684@qq.com）发起并开发，采用 **GPL-3.0** 许可证。所有衍生作品必须同样以 GPL 开源。详见 [LICENSE](LICENSE)。
 
+### No-Claude 补充协议
+
+除 GPLv3 外，本项目还包含独立的 [No-Claude Addendum](NO-CLAUDE-ADDENDUM.md)，限制 Anthropic、其关联方及代表其行事的人员或系统使用本项目。`LICENSE` 中的 GPLv3 原文不变。该许可证组合不是标准 GPLv3，也不是 OSI 认可的开源许可证。
+
 ## 联系方式
 
 * 官方网站：[https://aacode-ai.com](https://aacode-ai.com)

@@ -379,6 +379,10 @@ Copyright (c) 2024-2026 xiefujin <490021684@qq.com>. All rights reserved.
 
 This project is initiated and developed by xiefujin (github: [kandada](https://github.com/kandada), email: 490021684@qq.com), licensed under **GPL-3.0**. All derivative works must also be open source under GPL. See [LICENSE](LICENSE).
 
+### No-Claude Addendum
+
+In addition to GPLv3, this project includes the separate [No-Claude Addendum](NO-CLAUDE-ADDENDUM.md), which restricts use by Anthropic, its Affiliates, and persons or systems acting on their behalf. The GPLv3 text in `LICENSE` is not modified. This combined licensing arrangement is not standard GPLv3 and is not OSI-approved.
+
 ## Contact
 
 * Official Website: [https://aacode-ai.com](https://aacode-ai.com)

@@ -1,13 +1,14 @@
 // Copyright (c) 2026 xiefujin <490021684@qq.com>
 // Licensed under GPL-3.0, see LICENSE file for full license terms.
 
-//! Retrieval-style context control (replaces summary compaction).
+//! Retrieval-style context control with optional structured summaries.
 //!
-//! Instead of summarizing and deleting history, the full `messages` list is
-//! kept intact. The model is sent a *view* that starts at a frozen **cutoff**;
-//! older messages stay retrievable through `search_history` / `read_history`.
-//! The cutoff only moves forward and only when the view exceeds the trigger,
-//! which keeps the request prefix byte-stable for provider prompt caching.
+//! Full `messages` stay intact. The model gets a *view* starting at a frozen
+//! **cutoff**; older messages stay retrievable via `search_history` /
+//! `read_history`. When the cutoff advances, an optional validated summary of
+//! the omitted prefix (off/adaptive/always) is injected as a synthetic user
+//! checkpoint message. The cutoff only moves forward and only when the view
+//! exceeds the trigger, keeping the request prefix byte-stable for caching.
 
 use crate::agent::compact::estimate_messages_tokens;
 use crate::config::ContextConfig;
@@ -32,6 +33,8 @@ pub struct ContextCheckpoint {
     pub created_at: String,
     #[serde(default)]
     pub keep_tokens: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
 }
 
 /// A real user turn (excludes host-injected messages and checkpoint stubs).
@@ -74,7 +77,7 @@ fn estimate_view_tokens(
     latest_user: Option<usize>,
     stub_tokens: usize,
 ) -> usize {
-    if cutoff <= 0 {
+    if cutoff == 0 {
         return estimate_messages_tokens(messages);
     }
     let mut view: Vec<ChatMessage> = Vec::new();
@@ -398,6 +401,7 @@ impl RetrievalState {
                 session_id: session_id.to_string(),
                 created_at: now_iso(),
                 keep_tokens: keep,
+                summary: None,
             });
             changed = true;
         }
@@ -438,6 +442,7 @@ impl RetrievalState {
             session_id: session_id.to_string(),
             created_at: now_iso(),
             keep_tokens: keep,
+            summary: None,
         });
         (new_view, true, new_tokens, true)
     }
@@ -666,6 +671,7 @@ mod tests {
                 session_id: "s1".into(),
                 created_at: "old".into(),
                 keep_tokens: 10,
+                summary: None,
             }),
         };
         let mut messages = vec![msg("system", "SYS"), msg("user", "first")];
@@ -692,6 +698,7 @@ mod tests {
                 session_id: "s1".into(),
                 created_at: "old".into(),
                 keep_tokens: 10,
+                summary: None,
             }),
         };
         let messages = vec![
@@ -747,9 +754,12 @@ mod tests {
             session_id: "s1".into(),
             created_at: "now".into(),
             keep_tokens: 100,
+            summary: Some("SUMMARY".into()),
         };
         let v = serde_json::to_value(&cp).unwrap();
         let restored = RetrievalState::from_value(Some(v));
-        assert_eq!(restored.checkpoint.unwrap().cutoff_index, 5);
+        let restored = restored.checkpoint.unwrap();
+        assert_eq!(restored.cutoff_index, 5);
+        assert_eq!(restored.summary.as_deref(), Some("SUMMARY"));
     }
 }

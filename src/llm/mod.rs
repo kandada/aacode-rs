@@ -3,6 +3,7 @@
 
 pub mod anthropic;
 pub mod async_llm;
+pub mod media;
 pub mod openai;
 pub mod parse;
 pub mod sse;

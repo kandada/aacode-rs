@@ -88,6 +88,12 @@ pub struct ToolRegistry {
     active: Option<HashSet<String>>,
     /// When true, `call_tool` may only target read-only tools.
     read_only: bool,
+    /// Current tool profile label (for discovery headers).
+    profile: String,
+    /// Tools disabled by policy (e.g. media tools for non-vision models), even
+    /// when invoked indirectly through `call_tool`.
+    disabled: HashSet<String>,
+    subagent_manager: Option<std::sync::Arc<crate::agent::subagent_tasks::SubagentTaskManager>>,
 }
 
 impl ToolRegistry {
@@ -111,6 +117,19 @@ impl ToolRegistry {
 
     pub fn artifact_store(&self) -> Option<&crate::artifacts::ArtifactStore> {
         self.artifact_store.as_ref()
+    }
+
+    pub fn set_subagent_manager(
+        &mut self,
+        manager: std::sync::Arc<crate::agent::subagent_tasks::SubagentTaskManager>,
+    ) {
+        self.subagent_manager = Some(manager);
+    }
+
+    pub fn subagent_manager(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::agent::subagent_tasks::SubagentTaskManager>> {
+        self.subagent_manager.as_ref()
     }
 
     fn sanitize_observation(&self, obs: String) -> String {
@@ -143,6 +162,7 @@ impl ToolRegistry {
         let names = self.names();
         let active = select_profile(profile, &names);
         self.active = Some(active);
+        self.profile = profile.trim().to_lowercase();
         self.read_only = read_only;
     }
 
@@ -158,6 +178,28 @@ impl ToolRegistry {
         };
         names.sort();
         names
+    }
+
+    /// Force a registered tool active (used by sub-agent auxiliary tools that
+    /// are not part of the main profile lists).
+    pub fn activate(&mut self, name: &str) {
+        self.disabled.remove(name);
+        if let Some(active) = self.active.as_mut() {
+            if self.schemas.contains_key(name) {
+                active.insert(name.to_string());
+            }
+        }
+    }
+
+    /// Remove active tools matching a predicate (used for media-tool gating).
+    pub fn deactivate_where<F: Fn(&str) -> bool>(&mut self, pred: F) {
+        let blocked: Vec<String> = self.schemas.keys().filter(|n| pred(n)).cloned().collect();
+        for n in blocked {
+            self.disabled.insert(n.clone());
+            if let Some(active) = self.active.as_mut() {
+                active.remove(&n);
+            }
+        }
     }
 
     pub fn is_active(&self, name: &str) -> bool {
@@ -239,7 +281,14 @@ Use list_tool_schemas/get_tool_schema then call_tool(name, arguments) to invoke 
                     .get("active_only")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let mut out = String::from("Tool schemas:\n");
+                let active_count = self.active_names().len();
+                let total_count = self.names().len();
+                let mut out = format!(
+                    "Tool profile: {} ({} active schemas, {} available functions)\nUse get_tool_schema(name) for parameters, then call_tool(name, arguments).\n\nTool schemas:\n",
+                    if self.profile.is_empty() { "auto" } else { &self.profile },
+                    active_count,
+                    total_count
+                );
                 for tool_name in self.names() {
                     if active_only && !self.is_active(&tool_name) {
                         continue;
@@ -259,9 +308,20 @@ Use list_tool_schemas/get_tool_schema then call_tool(name, arguments) to invoke 
                     } else {
                         "inactive"
                     };
+                    let required: Vec<&str> = schema
+                        .parameters
+                        .iter()
+                        .filter(|p| p.required)
+                        .map(|p| p.name)
+                        .collect();
+                    let req_suffix = if required.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (required: {})", required.join(", "))
+                    };
                     out.push_str(&format!(
-                        "- {tool_name} [{status}]: {}\n",
-                        schema.description
+                        "- {tool_name} [{status}]: {}{}\n",
+                        schema.description, req_suffix
                     ));
                 }
                 out.push_str("\nUse get_tool_schema(name) then call_tool(name, arguments).");
@@ -291,6 +351,12 @@ Use list_tool_schemas/get_tool_schema then call_tool(name, arguments) to invoke 
                 }
                 if self.read_only && !is_read_only(target) {
                     return format!("Error: read-only mode: tool '{target}' is not allowed");
+                }
+                if self.disabled.contains(target) {
+                    if target == "read_image" {
+                        return "Error: read_image is unavailable for the current model/profile: read_image. Use understand_image(image_path=...) for a text description.".into();
+                    }
+                    return format!("Error: tool '{target}' is disabled for this model/profile");
                 }
                 let arguments = args
                     .get("arguments")
@@ -391,22 +457,22 @@ fn select_profile(profile: &str, available: &[String]) -> HashSet<String> {
             "run_shell"
                 | "run_skills"
                 | "delegate_task"
+                | "collect_tasks"
+                | "get_task_status"
+                | "cancel_task"
                 | "add_todo_item"
                 | "mark_todo_completed"
                 | "update_todo_item"
                 | "get_todo_summary"
                 | "list_todo_files"
+                | "add_execution_record"
                 | "search_history"
                 | "read_history"
         )
     };
     let is_auto_web = |name: &str| matches!(name, "search_web" | "fetch_url" | "fetch_rendered");
-    let is_web = |name: &str| {
-        matches!(
-            name,
-            "search_web" | "fetch_url" | "search_code" | "fetch_rendered"
-        )
-    };
+    let is_light_media = |name: &str| matches!(name, "understand_image" | "read_image");
+    let is_web = |name: &str| matches!(name, "search_web" | "fetch_url" | "fetch_rendered");
     let is_browser = |name: &str| {
         matches!(
             name,
@@ -429,11 +495,11 @@ fn select_profile(profile: &str, available: &[String]) -> HashSet<String> {
         } else {
             match lower.as_str() {
                 "core" => is_core(name),
-                "auto" => is_core(name) || is_auto_web(name),
+                "auto" => is_core(name) || is_auto_web(name) || is_light_media(name),
                 "web" => is_core(name) || is_web(name) || is_browser(name) || is_mcp(name),
                 "full" => true,
                 // Unknown/empty profile falls back to lean auto.
-                _ => is_core(name) || is_auto_web(name),
+                _ => is_core(name) || is_auto_web(name) || is_light_media(name),
             }
         };
         if include {
@@ -541,6 +607,7 @@ mod tests {
         reg.register(Box::new(EchoTool("run_shell")));
         reg.register(Box::new(EchoTool("search_web")));
         reg.register(Box::new(EchoTool("understand_image")));
+        reg.register(Box::new(EchoTool("understand_video")));
         reg.register(Box::new(EchoTool("browser_call")));
         reg.install_meta_schemas();
         reg
@@ -553,13 +620,15 @@ mod tests {
         let active = reg.active_names();
         assert!(active.contains(&"run_shell".into()));
         assert!(active.contains(&"search_web".into()));
-        assert!(!active.contains(&"understand_image".into()));
+        assert!(active.contains(&"understand_image".into()));
+        assert!(!active.contains(&"understand_video".into()));
         assert!(!active.contains(&"browser_call".into()));
         for meta in ["list_tool_schemas", "get_tool_schema", "call_tool"] {
             assert!(active.contains(&meta.into()), "missing meta {meta}");
         }
         reg.set_profile("full", false);
         assert!(reg.active_names().contains(&"understand_image".into()));
+        assert!(reg.active_names().contains(&"understand_video".into()));
         assert!(reg.active_names().contains(&"browser_call".into()));
     }
 
@@ -570,7 +639,7 @@ mod tests {
         let out = reg
             .execute(
                 "call_tool",
-                json!({"name": "understand_image", "arguments": {"text": "hi"}}),
+                json!({"name": "understand_video", "arguments": {"text": "hi"}}),
                 &AtomicBool::new(false),
             )
             .await;
@@ -578,11 +647,11 @@ mod tests {
         let listing = reg
             .execute(
                 "list_tool_schemas",
-                json!({"query": "understand"}),
+                json!({"query": "video"}),
                 &AtomicBool::new(false),
             )
             .await;
-        assert!(listing.contains("understand_image"));
+        assert!(listing.contains("understand_video"));
         assert!(listing.contains("inactive"));
     }
 
@@ -722,6 +791,7 @@ mod tests {
             "fetch_url",
             "browser_call",
             "understand_image",
+            "understand_video",
             "mcp_demo",
             "custom_widget",
         ] {
@@ -802,6 +872,9 @@ mod tests {
             "browser_call",
             "mcp_demo",
             "understand_image",
+            "read_image",
+            "understand_video",
+            "analyze_image_consistency",
         ] {
             reg.register(Box::new(EchoTool(name)));
         }
@@ -818,6 +891,8 @@ mod tests {
             "search_web",
             "fetch_url",
             "fetch_rendered",
+            "understand_image",
+            "read_image",
             "list_tool_schemas",
             "get_tool_schema",
             "call_tool",
@@ -839,12 +914,13 @@ mod tests {
             "ui_snapshot",
             "browser_call",
             "mcp_demo",
-            "understand_image",
+            "understand_video",
+            "analyze_image_consistency",
         ] {
             assert!(!active.contains(&hidden.into()), "auto must hide {hidden}");
         }
         assert!(
-            active.len() <= 16,
+            active.len() <= 18,
             "auto schema surface is too large: {}",
             active.len()
         );
@@ -931,11 +1007,11 @@ mod tests {
         let out = reg
             .execute(
                 "list_tool_schemas",
-                json!({"active_only": true, "query": "image"}),
+                json!({"active_only": true, "query": "video"}),
                 &AtomicBool::new(false),
             )
             .await;
-        assert!(!out.contains("understand_image"), "got: {out}");
+        assert!(!out.contains("understand_video"), "got: {out}");
         let out = reg
             .execute(
                 "list_tool_schemas",
@@ -944,6 +1020,15 @@ mod tests {
             )
             .await;
         assert!(out.contains("understand_image"));
+        assert!(out.contains("[active]"));
+        let out = reg
+            .execute(
+                "list_tool_schemas",
+                json!({"query": "video"}),
+                &AtomicBool::new(false),
+            )
+            .await;
+        assert!(out.contains("understand_video"));
         assert!(out.contains("inactive"));
     }
 
@@ -960,7 +1045,8 @@ mod tests {
         let fallback = reg.active_names();
         assert!(fallback.contains(&"search_web".into()));
         assert!(!fallback.contains(&"browser_call".into()));
-        assert!(!fallback.contains(&"understand_image".into()));
+        assert!(fallback.contains(&"understand_image".into()));
+        assert!(!fallback.contains(&"understand_video".into()));
     }
 
     #[tokio::test]
@@ -970,12 +1056,12 @@ mod tests {
         let out = reg
             .execute(
                 "get_tool_schema",
-                json!({"name": "understand_image"}),
+                json!({"name": "understand_video"}),
                 &AtomicBool::new(false),
             )
             .await;
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v["name"], "understand_image");
+        assert_eq!(v["name"], "understand_video");
         assert_eq!(v["parameters"]["type"], "object");
 
         let missing = reg

@@ -158,7 +158,7 @@ fn looks_binary(bytes: &[u8]) -> bool {
 }
 
 fn take_preview(
-    store: &ArtifactStore,
+    _store: &ArtifactStore,
     budget: &PreviewBudget,
     limits: &SanitizeLimits,
     bytes: &[u8],

@@ -69,6 +69,7 @@ Available tools:
     - understand_video: Understand video content, analyze scenes, people, actions, etc.
     - understand_ui_design: Analyze UI design mockups/screenshots and generate frontend code
     - analyze_image_consistency: Check image consistency (people or objects) across multiple images
+    - Attachments are project-relative files; use multimodal tools only when visual inspection is needed. understand_image returns a text description; read_image loads the image into this model when direct image input is supported.
 8. Phone device commands (mobile fastshell only — run via run_shell):
     camera, record, play, say, photolib, location, clipboard, sensor, notify, vibrate, battery,
     share, open, contacts, device info, device network. Paths are sandbox-relative. If a
@@ -94,7 +95,7 @@ Older messages may be omitted from context. Full history is persisted. Use searc
  - Do not repeat the same tool call with the same arguments once you have a useful result; use the result and move on.
  - Use clear file paths and `file:line` references when discussing code.
  - Prefer line-level edits (sed/awk/diff) for existing files; when creating very large files, split across multiple calls (write_chunk → append_chunk) to avoid API truncation.
- - Use delegate_task/sub-agents only when it clearly saves context or the user asks for it.
+ - Use delegate_task/sub-agents when work is independent and parallelizable, or when it clearly saves context. For parallel work launch multiple `delegate_task(background=true)` calls in the SAME response, then continue useful work or call `collect_tasks(wait=true)` and synthesize all reports before your final answer. Background is the default. Do not delegate trivial one-step tasks.
 
 📏 Output handling:
     - run_shell: Default output is capped at 20,000 chars / 500 lines. If you truly need everything, pass full_output=true. Full output is archived under .aacode/extracts and the result includes the path.
@@ -171,7 +172,7 @@ pub fn sub_agent_prompt(agent_type: &str) -> String {
     format!(
         "{base}\n\nFocus on completing this specific task. Use the provided tools to complete your task. \
          Always use native tool_calls — do not output JSON tool call info in your response. \
-         When done, output a final, self-contained text summary (no tool calls)."
+         When the task is complete, call submit_result exactly once with a concise summary and any evidence; do not call other tools after submit_result. Then output a final, self-contained text summary (no tool calls)."
     )
 }
 

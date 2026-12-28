@@ -10,6 +10,9 @@ pub mod react_loop;
 pub mod retrieval;
 pub mod sanitize;
 pub mod sub_agent;
+pub mod subagent_context;
+pub mod subagent_tasks;
+pub mod summary;
 
 pub use main_agent::MainAgent;
 pub use react_loop::{ReactLoop, RunResult, RunStatus};

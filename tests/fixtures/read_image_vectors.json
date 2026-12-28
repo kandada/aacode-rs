@@ -1,0 +1,28 @@
+{
+  "tool": {
+    "name": "read_image",
+    "description": "Load a project image into the current model context for direct inspection (not via the configured vision model). Requires the routed main model and provider to support image input in tool results; if unavailable, use understand_image for a text description.",
+    "parameter": {
+      "name": "image_path",
+      "description": "Project image path, e.g. 'attachments/screenshot.png'",
+      "required": true,
+      "aliases": [
+        "image",
+        "path",
+        "file"
+      ]
+    }
+  },
+  "prompt_line": "- Attachments are project-relative files; use multimodal tools only when visual inspection is needed. understand_image returns a text description; read_image loads the image into this model when direct image input is supported.",
+  "marker": "[[aacode-read-image:{path}]]",
+  "errors": {
+    "unsupported_model": "read_image is unavailable for the current routed model: it does not declare image input. Use understand_image(image_path=...) for a text description.",
+    "missing_path": "read_image requires image_path.",
+    "outside_project": "read_image path must stay inside the project directory.",
+    "empty_file": "read_image failed: image file is empty",
+    "missing_file": "read_image file not found: {path}",
+    "too_large": "read_image failed: File too large: 0.0MB, max supported: 0.0MB",
+    "unsupported_format": "read_image failed: Unsupported file format: .txt, supported formats: .jpg, .jpeg, .png, .gif, .webp, .bmp",
+    "unsupported_path_chars": "read_image failed: image path cannot contain '[', ']', or newlines"
+  }
+}

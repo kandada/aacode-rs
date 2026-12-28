@@ -363,6 +363,9 @@ impl SessionManager {
             return out;
         };
         for (id, mut entry) in entries {
+            if !valid_session_id(&id) {
+                continue;
+            }
             if let Value::Object(map) = &mut entry {
                 // Coerce legacy string/null counters; a single malformed entry
                 // must not discard the whole session index.
@@ -392,14 +395,17 @@ impl SessionManager {
                 for key in ["cache_hit_rate", "cost"] {
                     match map.get(key) {
                         Some(Value::String(s)) => {
-                            if let Ok(n) = s.trim().parse::<f64>() {
-                                map.insert(key.to_string(), serde_json::json!(n));
-                            }
+                            let n = s.trim().parse::<f64>().unwrap_or(0.0);
+                            let n = if n.is_finite() { n } else { 0.0 };
+                            map.insert(key.to_string(), serde_json::json!(n));
                         }
                         Some(Value::Null) | None => {
                             map.insert(key.to_string(), serde_json::json!(0.0));
                         }
-                        _ => {}
+                        Some(Value::Number(_)) => {}
+                        _ => {
+                            map.insert(key.to_string(), serde_json::json!(0.0));
+                        }
                     }
                 }
                 if map.get("title").map(|v| v.is_null()).unwrap_or(true) {
@@ -418,7 +424,7 @@ impl SessionManager {
             }
             match serde_json::from_value::<SessionSummary>(entry) {
                 Ok(mut summary) => {
-                    if summary.session_id.is_empty() {
+                    if !valid_session_id(&summary.session_id) {
                         summary.session_id = id.clone();
                     }
                     out.insert(id, summary);
@@ -565,6 +571,9 @@ impl SessionManager {
 
     fn save_current(&self) -> Result<()> {
         if let Some(id) = &self.current_session_id {
+            if !valid_session_id(id) {
+                return Err(AacodeError::Config(format!("invalid session id: {id}")));
+            }
             let created_at = self
                 .load_index()
                 .get(id)
@@ -585,6 +594,9 @@ impl SessionManager {
 
     /// Load an existing session as current.
     pub fn switch_session(&mut self, id: &str) -> Result<bool> {
+        if !valid_session_id(id) {
+            return Ok(false);
+        }
         let path = self.session_path(id);
         if !path.exists() {
             return Ok(false);
@@ -634,6 +646,9 @@ impl SessionManager {
     /// is exported verbatim — callers are responsible for not exporting
     /// sessions that contain secrets.
     pub fn export_jsonl(&self, id: &str) -> Result<String> {
+        if !valid_session_id(id) {
+            return Err(AacodeError::Config(format!("invalid session id: {id}")));
+        }
         let path = self.session_path(id);
         let text = std::fs::read_to_string(&path)?;
         let file: SessionFile = serde_json::from_str(&text)?;
@@ -675,6 +690,11 @@ impl SessionManager {
     /// the assistant so tool pairing is always intact. The retrieval checkpoint
     /// is reset (it is recomputed safely for the new session).
     pub fn fork_session(&mut self, source_id: &str, upto: Option<usize>) -> Result<String> {
+        if !valid_session_id(source_id) {
+            return Err(AacodeError::Config(format!(
+                "invalid session id: {source_id}"
+            )));
+        }
         let path = self.session_path(source_id);
         let text = std::fs::read_to_string(&path)?;
         let source: SessionFile = serde_json::from_str(&text)?;
@@ -754,7 +774,7 @@ impl SessionManager {
                         continue;
                     }
                     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-                    if stem == "sessions_index" {
+                    if stem == "sessions_index" || !valid_session_id(stem) {
                         continue;
                     }
                     if let Ok(s) = std::fs::read_to_string(&path) {
@@ -764,6 +784,9 @@ impl SessionManager {
                             } else {
                                 file.session_id.clone()
                             };
+                            if !valid_session_id(&file_sid) {
+                                continue;
+                            }
                             let title = file
                                 .messages
                                 .first()
@@ -813,6 +836,9 @@ impl SessionManager {
 
     /// Delete a session file + index entry.
     pub fn delete_session(&mut self, id: &str) -> Result<bool> {
+        if !valid_session_id(id) {
+            return Ok(false);
+        }
         let mut index = self.load_index();
         if index.remove(id).is_none() {
             return Ok(false);
@@ -829,6 +855,9 @@ impl SessionManager {
 
     /// Read messages of a session file directly (without switching).
     pub fn read_session_messages(&self, id: &str) -> Vec<SessionMessage> {
+        if !valid_session_id(id) {
+            return Vec::new();
+        }
         let path = self.session_path(id);
         if let Ok(s) = std::fs::read_to_string(&path) {
             if let Ok(file) = serde_json::from_str::<SessionFile>(&s) {
@@ -843,6 +872,9 @@ impl SessionManager {
     /// updates the stored title); otherwise an empty session file + index entry
     /// are created.
     pub fn ensure_session(&mut self, sid: &str, title: &str) -> Result<()> {
+        if !valid_session_id(sid) {
+            return Err(AacodeError::Config(format!("invalid session id: {sid}")));
+        }
         let mut index = self.load_index();
         let now = now_iso();
         if let Some(s) = index.get_mut(sid) {
@@ -889,6 +921,9 @@ impl SessionManager {
 
     /// Set an explicit title on an existing session (no-op if missing).
     pub fn rename_session(&mut self, sid: &str, title: &str) -> Result<()> {
+        if !valid_session_id(sid) {
+            return Err(AacodeError::Config(format!("invalid session id: {sid}")));
+        }
         let mut index = self.load_index();
         if let Some(s) = index.get_mut(sid) {
             s.title = title.to_string();
@@ -938,6 +973,9 @@ impl SessionManager {
 
     /// Bump `last_activity` of an existing session (no-op if missing).
     pub fn touch_session(&mut self, sid: &str) -> Result<()> {
+        if !valid_session_id(sid) {
+            return Err(AacodeError::Config(format!("invalid session id: {sid}")));
+        }
         let mut index = self.load_index();
         if let Some(s) = index.get_mut(sid) {
             s.last_activity = now_iso();
@@ -949,6 +987,9 @@ impl SessionManager {
     /// Append messages to a session file (creating the session if missing),
     /// then refresh the index entry (counts + last_activity + title fallback).
     pub fn append_session_messages(&mut self, sid: &str, msgs: Vec<SessionMessage>) -> Result<()> {
+        if !valid_session_id(sid) {
+            return Err(AacodeError::Config(format!("invalid session id: {sid}")));
+        }
         let path = self.session_path(sid);
         let existing_file = std::fs::read_to_string(&path)
             .ok()
@@ -2038,5 +2079,85 @@ mod tests {
         let mut loaded = SessionManager::new(&dir);
         assert!(loaded.switch_session(&sid).unwrap());
         assert!(loaded.bootstrap().is_none());
+    }
+
+    #[test]
+    fn internal_session_methods_reject_path_traversal_ids() {
+        let dir = std::env::temp_dir().join(format!(
+            "aacode_session_traversal_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut sm = SessionManager::new(&dir);
+        let bad = "../escape";
+        assert!(sm.switch_session(bad).unwrap() == false);
+        assert!(sm.delete_session(bad).unwrap() == false);
+        assert!(sm.ensure_session(bad, "evil").is_err());
+        assert!(sm.rename_session(bad, "evil").is_err());
+        assert!(sm.touch_session(bad).is_err());
+        assert!(sm.append_session_messages(bad, vec![]).is_err());
+        assert!(sm.export_jsonl(bad).is_err());
+        assert!(sm.fork_session(bad, None).is_err());
+        assert!(sm.read_session_messages(bad).is_empty());
+        assert!(!dir.join(".aacode").join("escape.json").exists());
+
+        // Malicious index keys must not surface as sessions.
+        let sessions = dir.join(".aacode").join("sessions");
+        std::fs::write(
+            sessions.join("sessions_index.json"),
+            serde_json::json!({
+                "../escape": {"session_id": "../escape", "title": "evil"},
+                "good": {"session_id": "good", "title": "good"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let listed = sm.list_sessions();
+        assert!(listed.iter().all(|s| s.session_id != "../escape"));
+        assert!(listed.iter().any(|s| s.session_id == "good"));
+    }
+
+    #[test]
+    fn malformed_index_float_fields_are_coerced_to_zero() {
+        let dir = std::env::temp_dir().join(format!(
+            "aacode_session_bad_float_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sm = SessionManager::new(&dir);
+        let sessions = dir.join(".aacode").join("sessions");
+        std::fs::write(
+            sessions.join("sessions_index.json"),
+            serde_json::json!({
+                "s1": {
+                    "session_id": "s1",
+                    "cache_hit_rate": "not-a-float",
+                    "cost": "NaN",
+                    "title": "ok"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let index = sm.load_index();
+        let s = index.get("s1").expect("malformed float entry survives");
+        assert_eq!(s.cache_hit_rate, 0.0);
+        assert_eq!(s.cost, 0.0);
+    }
+
+    #[test]
+    fn save_current_rejects_invalid_current_session_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "aacode_session_bad_current_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut sm = SessionManager::new(&dir);
+        sm.current_session_id = Some("../escape".into());
+        assert!(sm.save_current().is_err());
+        assert!(!dir.join(".aacode").join("escape.json").exists());
     }
 }

@@ -579,3 +579,25 @@ mod tests {
         assert!(s.read().contains("new desc"));
     }
 }
+
+/// Deprecated compatibility shim (Python parity): silently succeeds.
+pub struct AddExecutionRecordTool;
+#[async_trait::async_trait]
+impl Tool for AddExecutionRecordTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema::new(
+            "add_execution_record",
+            "(Deprecated) Execution records have been merged into the logging system.",
+            vec![ToolParameter::new(
+                "record",
+                ParamType::String,
+                false,
+                "Execution record description",
+                &["description", "message", "summary", "text"],
+            )],
+        )
+    }
+    async fn call(&self, _args: &Value, _cancel: &AtomicBool) -> Result<String> {
+        Ok(json!({"success": true, "message": "Execution records have been merged into the log system"}).to_string())
+    }
+}

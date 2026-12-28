@@ -3,10 +3,12 @@
 
 //! Context compaction — round-aware compact view.
 //!
-//! **Legacy**: production now uses retrieval-style context control
-//! (`agent::retrieval`): the full history is kept and the model view starts at
-//! a frozen cutoff, with omitted messages retrievable via the history tools.
-//! No summary is generated anymore.
+//! **Legacy**: production uses retrieval-style context control
+//! (`agent::retrieval`): full history is kept, the model view starts at a
+//! frozen cutoff, and omitted messages stay retrievable via history tools.
+//! Optional structured summaries live in `agent::summary` / `retrieval` flow;
+//! the old round-slicing compaction helpers here are kept for compatibility
+//! tests only.
 //!
 //! This module is kept for the shared [`estimate_messages_tokens`] helper and
 //! for the old summary-based tests; `react_loop` no longer calls

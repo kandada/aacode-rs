@@ -27,7 +27,9 @@ pub struct MainAgent {
     project_path: PathBuf,
     backend: Arc<dyn ShellBackend>,
     llm: Box<dyn LlmClient>,
+    summary_llm: Option<Box<dyn LlmClient>>,
     context: ContextManager,
+    cancel_flag: Option<Arc<AtomicBool>>,
 }
 
 impl MainAgent {
@@ -36,6 +38,7 @@ impl MainAgent {
         project_path: PathBuf,
         backend: Arc<dyn ShellBackend>,
     ) -> Self {
+        config.resolve_catalog_defaults();
         config.apply_flat_context();
         config.apply_compat_defaults();
         // Wire config.timeouts.model_request into the LLM agent's per-request deadline
@@ -48,6 +51,12 @@ impl MainAgent {
             }
         }
         let llm = build_client(&config.model);
+        let summary_llm = config.resolve_summary_model().map(|mut model| {
+            if model.request_timeout_secs.is_none() {
+                model.request_timeout_secs = Some(config.timeouts.model_request);
+            }
+            build_client(&model)
+        });
         // (c) 2026 xiefujin <490021684@qq.com> — GPL-3.0
         let context = ContextManager::new(&project_path);
         MainAgent {
@@ -55,8 +64,15 @@ impl MainAgent {
             project_path,
             backend,
             llm,
+            summary_llm,
             context,
+            cancel_flag: None,
         }
+    }
+
+    pub fn with_cancel_flag(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.cancel_flag = Some(flag);
+        self
     }
 
     /// Build the full tool registry with all concrete tools wired up,
@@ -85,7 +101,12 @@ impl MainAgent {
     /// Working Directory + PLANNING_IN_THOUGHT are anchored per session.
     /// Byte-identical across execute() calls → provider KV cache stays hot.
     fn build_system_prompt(&self, _registry: &ToolRegistry, skills_list: &str) -> String {
-        let mut prompt = SYSTEM_PROMPT_FOR_MAIN_AGENT.replace("{skills_list}", skills_list);
+        let mut prompt = format!(
+            "Current OS: {}\nCurrent model: {}\n\n",
+            std::env::consts::OS,
+            self.config.model.name
+        );
+        prompt.push_str(&SYSTEM_PROMPT_FOR_MAIN_AGENT.replace("{skills_list}", skills_list));
         prompt.push_str(&format!(
             "\n\n## Working Directory\nYour current working directory is: {}\nFor project files, use paths relative to this directory.",
             self.project_path.display()
@@ -175,6 +196,13 @@ impl MainAgent {
         }
 
         let (registry, sid_holder) = self.build_registry_with_holder();
+        if let Some(manager) = registry.subagent_manager() {
+            manager.set_parent_cancel(
+                self.cancel_flag
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
+            );
+        }
         // Sync the todo store with the current session.
         {
             let mut sid = sid_holder.lock().unwrap();
@@ -307,8 +335,16 @@ Re-read init.md or the skills list if this task depends on them."
         // boundary. The equivalent guidance already lives in the system
         // prompt (see `prompts::SYSTEM_PROMPT_FOR_MAIN_AGENT`).
         messages.push(ChatMessage::user(task));
+        if let Some(manager) = registry.subagent_manager() {
+            manager.set_parent_context(crate::agent::subagent_context::ParentContext::new(
+                session.current_session_id.clone().unwrap_or_default(),
+                self.project_path.to_string_lossy().to_string(),
+                messages.clone(),
+            ));
+        }
 
-        let loop_ = ReactLoop::new(self.llm.as_ref(), &registry, &self.config, native);
+        let loop_ = ReactLoop::new(self.llm.as_ref(), &registry, &self.config, native)
+            .with_summary_llm(self.summary_llm.as_deref());
         let result = loop_.run(messages, session, emitter, cancel).await;
         let _ = session.flush();
         result
@@ -449,7 +485,7 @@ use spaces",
             .filter_map(|t| t["function"]["name"].as_str())
             .collect();
         assert!(
-            names.len() <= 16,
+            names.len() <= 20,
             "default auto profile advertises {} tools: {names:?}",
             names.len()
         );
@@ -459,6 +495,9 @@ use spaces",
             "list_tool_schemas",
             "get_tool_schema",
             "call_tool",
+            "collect_tasks",
+            "get_task_status",
+            "cancel_task",
         ] {
             assert!(names.contains(&expected), "missing {expected}: {names:?}");
         }
@@ -517,6 +556,8 @@ use spaces",
         let reg = agent.build_registry();
         let p = agent.build_system_prompt(&reg, "(no skills installed)");
         assert!(p.contains("Working Directory"));
+        assert!(p.starts_with("Current OS:"));
+        assert!(p.contains("Current model: deepseek-chat"));
         assert!(!p.contains("{skills_list}"));
         // Static config belongs in messages[0].
         assert!(p.contains("Project Init Instructions"));

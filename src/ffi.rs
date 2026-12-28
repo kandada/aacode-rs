@@ -433,6 +433,7 @@ pub extern "C" fn aacode_task_start(
     };
 
     let mut config: AgentConfig = serde_json::from_value(v).unwrap_or_default();
+    config.resolve_catalog_defaults();
     config.apply_env();
 
     let (rt, fs_cancel) = match build_runtime(&config, &project_path) {
@@ -452,6 +453,7 @@ pub extern "C" fn aacode_task_start(
     };
 
     let cancel2 = cancel.clone();
+    let rt = rt.with_cancel_flag(cancel.clone());
     let tx_for_handle = tx.clone();
     let join = TOKIO_RT.spawn(async move {
         // Hold the session guard for the duration of the task.
@@ -572,6 +574,7 @@ pub extern "C" fn aacode_validate_api_key(config_json: *const c_char) -> *mut c_
             }
         };
         let mut config: AgentConfig = serde_json::from_str(&input).unwrap_or_default();
+        config.resolve_catalog_defaults();
         config.apply_env();
         let client = crate::llm::build_client(&config.model);
         let handle = TOKIO_RT.handle().clone();
@@ -1081,6 +1084,54 @@ pub extern "C" fn aacode_browser_available() -> i32 {
 }
 
 /// Free a string previously returned by this library.
+/// Return the packaged provider catalog JSON (caller frees with aacode_free_string).
+#[no_mangle]
+pub extern "C" fn aacode_get_provider_catalog() -> *mut c_char {
+    to_c_string(crate::catalog::provider_catalog().to_string())
+}
+
+/// Return the packaged model catalog JSON (caller frees with aacode_free_string).
+#[no_mangle]
+pub extern "C" fn aacode_get_model_catalog() -> *mut c_char {
+    to_c_string(crate::catalog::model_catalog().to_string())
+}
+
+/// Discover models from a provider endpoint. `provider_json`:
+/// `{"id","type","base_url","api_key","env_key"}`.
+#[no_mangle]
+pub extern "C" fn aacode_discover_provider_models(provider_json: *const c_char) -> *mut c_char {
+    let input = match unsafe { cstr(provider_json) } {
+        Some(v) => v,
+        None => return to_c_string(json!({"error": "null provider config"}).to_string()),
+    };
+    to_c_string(crate::provider_discovery::discover(&input))
+}
+
+/// Cancel one background sub-agent by task_id. Returns `{"success":bool,...}`.
+#[no_mangle]
+pub extern "C" fn aacode_cancel_subagent(task_id: *const c_char) -> *mut c_char {
+    let id = match unsafe { cstr(task_id) } {
+        Some(v) => v,
+        None => return to_c_string(json!({"success": false, "error": "null task_id"}).to_string()),
+    };
+    to_c_string(crate::agent::subagent_tasks::cancel_task_global(&id).to_string())
+}
+
+/// Resolve a v3 config JSON (catalog + overrides) into an effective config JSON.
+#[no_mangle]
+pub extern "C" fn aacode_resolve_config(config_json: *const c_char) -> *mut c_char {
+    let input = match unsafe { cstr(config_json) } {
+        Some(v) => v,
+        None => return to_c_string(json!({"error": "null config"}).to_string()),
+    };
+    let mut config: AgentConfig = serde_json::from_str(&input).unwrap_or_default();
+    config.resolve_catalog_defaults();
+    match serde_json::to_string(&config) {
+        Ok(s) => to_c_string(s),
+        Err(e) => to_c_string(json!({"error": e.to_string()}).to_string()),
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn aacode_free_string(ptr: *mut c_char) {
     // (c) 2026 xiefujin <490021684@qq.com> — GPL-3.0

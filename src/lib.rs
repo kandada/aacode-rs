@@ -8,8 +8,10 @@
 //!
 //! Module layout mirrors `design.md` §4.
 
+pub mod catalog;
 pub mod config;
 pub mod error;
+pub mod provider_discovery;
 pub mod stream;
 
 pub mod agent;
